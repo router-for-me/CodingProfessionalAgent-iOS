@@ -11,6 +11,7 @@ struct ComposerBar: View {
     var commands: [SlashCommand] = []
     var skills: [RemoteSkill] = []
     var skillTrigger = SkillTrigger.dollar
+    var onRefreshSkills: () -> Void = {}
     var onAttach: () -> Void = {}
     var onSubmit: () -> Void = {}
     var onStop: () -> Void = {}
@@ -21,6 +22,7 @@ struct ComposerBar: View {
         let menuItems = isFocused
             ? ComposerMenu.items(for: draft, commands: commands, skills: skills, trigger: skillTrigger)
             : []
+        let isSkillMenuActive = isFocused && ComposerMenu.isSkillMenuActive(for: draft, trigger: skillTrigger)
         HStack(alignment: .bottom, spacing: 0) {
             ComposerIconButton(systemImage: "plus", action: onAttach)
             ComposerTextView(
@@ -58,6 +60,16 @@ struct ComposerBar: View {
         // A capsule while single-line, a rounded rectangle once it grows.
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .composerSuggestionMenu(menuItems, onSelect: select)
+        .onChange(of: isFocused) { _, focused in
+            if focused {
+                onRefreshSkills()
+            }
+        }
+        .onChange(of: isSkillMenuActive) { _, active in
+            if active {
+                onRefreshSkills()
+            }
+        }
     }
 
     private func select(_ item: ComposerMenuItem) {
@@ -90,6 +102,7 @@ struct ExpandedComposer: View {
     var commands: [SlashCommand] = []
     var skills: [RemoteSkill] = []
     var skillTrigger = SkillTrigger.dollar
+    var onRefreshSkills: () -> Void = {}
     var onAttach: () -> Void = {}
     // Name of the selected model, shown to the left of the reasoning gauge.
     var modelName = ""
@@ -104,6 +117,7 @@ struct ExpandedComposer: View {
         let menuItems = isFocused
             ? ComposerMenu.items(for: draft, commands: commands, skills: skills, trigger: skillTrigger)
             : []
+        let isSkillMenuActive = isFocused && ComposerMenu.isSkillMenuActive(for: draft, trigger: skillTrigger)
         let showsAttachments = !attachments.isEmpty || attachments.isProcessing
         VStack(alignment: .leading, spacing: 16) {
             if showsAttachments {
@@ -164,6 +178,16 @@ struct ExpandedComposer: View {
         .animation(.snappy, value: showsAttachments)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 30, style: .continuous))
         .composerSuggestionMenu(menuItems, onSelect: select)
+        .onChange(of: isFocused) { _, focused in
+            if focused {
+                onRefreshSkills()
+            }
+        }
+        .onChange(of: isSkillMenuActive) { _, active in
+            if active {
+                onRefreshSkills()
+            }
+        }
     }
 
     private func select(_ item: ComposerMenuItem) {

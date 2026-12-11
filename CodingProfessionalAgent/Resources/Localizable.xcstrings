@@ -1135,6 +1135,23 @@
         }
       }
     },
+    "composer.skillPinned" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pinned"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已置顶"
+          }
+        }
+      }
+    },
     "composer.stop" : {
       "extractionState" : "stale",
       "localizations" : {

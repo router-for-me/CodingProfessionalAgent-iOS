@@ -454,6 +454,7 @@ enum L10n {
         static var modelSubtitleDefault: String { L10n.string("composer.modelSubtitleDefault") }
         static var commandKind: String { L10n.string("composer.commandKind") }
         static var skillKind: String { L10n.string("composer.skillKind") }
+        static var skillPinned: String { L10n.string("composer.skillPinned") }
         static func skillAccessibility(_ name: String) -> String { L10n.format("composer.skillAccessibility", name) }
     }
 

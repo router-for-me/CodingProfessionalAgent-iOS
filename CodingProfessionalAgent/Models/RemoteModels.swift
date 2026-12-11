@@ -538,7 +538,7 @@ enum AskDecision: Sendable {
 }
 
 // Defaults read from the desktop app settings (`app-state` key in the KV store).
-struct RemoteDefaults: Sendable {
+struct RemoteDefaults: Equatable, Sendable {
     var modelId = ""
     var reasoningLevel = ""
     var speed = "standard"
@@ -551,6 +551,8 @@ struct RemoteDefaults: Sendable {
     var skillDefaultMode = "auto"
     var skillModes: [String: String] = [:]
     var skillTrigger = SkillTrigger.dollar
+    // Normalized (trimmed, lowercased) skill names pinned in desktop settings (`settings.skills.pinnedSkills`).
+    var pinnedSkills: Set<String> = []
 
     init() {}
 
@@ -559,6 +561,18 @@ struct RemoteDefaults: Sendable {
         let configured = skillModes[name]
         let mode = configured == nil || configured == "default" ? skillDefaultMode : configured
         return mode != "disabled"
+    }
+
+    // Mirrors the desktop's `isSkillPinned`.
+    func isSkillPinned(_ name: String) -> Bool {
+        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return false }
+        if pinnedSkills.contains(key) {
+            return true
+        }
+        return pinnedSkills.contains {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key
+        }
     }
 
     init(appState: JSONValue) {
@@ -590,6 +604,15 @@ struct RemoteDefaults: Sendable {
                     skillModes[name] = mode
                 }
             }
+            if let pinned = skills["pinnedSkills"]?.arrayValue {
+                for item in pinned {
+                    guard let raw = item.stringValue else { continue }
+                    let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !normalized.isEmpty {
+                        pinnedSkills.insert(normalized)
+                    }
+                }
+            }
         }
     }
 }
@@ -610,9 +633,10 @@ struct RemoteSkill: Identifiable, Hashable, Sendable {
     let name: String
     let description: String
     let filePath: String
+    var isPinned: Bool = false
 
     var id: String {
-        name.lowercased()
+        name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     var displayName: String {

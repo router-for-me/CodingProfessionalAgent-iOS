@@ -96,6 +96,8 @@ final class DesktopClient: Identifiable {
     @ObservationIgnored private var isLoadingSkillUsage = false
     @ObservationIgnored private var needsSkillUsageReload = false
     @ObservationIgnored private var lastSkillUsageFetch = Date.distantPast
+    @ObservationIgnored private var isLoadingDefaults = false
+    @ObservationIgnored private var lastDefaultsFetch = Date.distantPast
     // Conversations on screen (view count by id) and pending read/unread metadata writes.
     private struct ReadSyncIntent: Equatable {
         var revision: Int
@@ -257,6 +259,8 @@ final class DesktopClient: Identifiable {
     func stop() {
         shouldRun = false
         generation += 1
+        isLoadingDefaults = false
+        lastDefaultsFetch = Date.distantPast
         reconnectTask?.cancel()
         reconnectTask = nil
         resetTurnOutcomeTracking()
@@ -284,6 +288,8 @@ final class DesktopClient: Identifiable {
             activeRuns = [:]
             models = []
             defaults = RemoteDefaults()
+            isLoadingDefaults = false
+            lastDefaultsFetch = Date.distantPast
             skillsByProjectPath = [:]
             skillUsageCounts = [:]
             subAgentsByParent = [:]
@@ -339,6 +345,8 @@ final class DesktopClient: Identifiable {
     private func connect() {
         generation += 1
         let current = generation
+        isLoadingDefaults = false
+        lastDefaultsFetch = Date.distantPast
         reconnectTask?.cancel()
         reconnectTask = nil
         closeSocket()
@@ -1780,7 +1788,11 @@ final class DesktopClient: Identifiable {
         let appStateValue = try? await call("kvstore:get", ["app-state"])
         guard current == generation else { return }
         if let appStateValue, !appStateValue.isNull {
-            defaults = RemoteDefaults(appState: appStateValue)
+            lastDefaultsFetch = Date()
+            let nextDefaults = RemoteDefaults(appState: appStateValue)
+            if nextDefaults != defaults {
+                defaults = nextDefaults
+            }
         }
         guard current == generation, state == .connected else { return }
         hasSynced = true
@@ -2016,7 +2028,10 @@ final class DesktopClient: Identifiable {
         // Count the skills at once, like the desktop composer, until the metrics catch up.
         guard current == generation else { return }
         for reference in request.skillReferences {
-            skillUsageCounts[reference.name.lowercased(), default: 0] += 1
+            let key = reference.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !key.isEmpty {
+                skillUsageCounts[key, default: 0] += 1
+            }
         }
     }
 
@@ -2791,11 +2806,20 @@ final class DesktopClient: Identifiable {
 
     // MARK: - Skills
 
-    // Enabled skills for a project folder, most used first, then by name (desktop `buildSkillSuggestions`).
+    // Enabled skills for a project folder, pinned first, then most used, then by name
+    // (desktop `buildSkillSuggestions` / `buildSlashSuggestionsWithDiagnostics`).
     func skills(forProjectPath projectPath: String?) -> [RemoteSkill] {
         (skillsByProjectPath[projectPath ?? ""] ?? [])
             .filter { defaults.isSkillEnabled($0.name) }
+            .map { skill in
+                var resolved = skill
+                resolved.isPinned = defaults.isSkillPinned(skill.name)
+                return resolved
+            }
             .sorted { lhs, rhs in
+                if lhs.isPinned != rhs.isPinned {
+                    return lhs.isPinned
+                }
                 let lhsCount = skillUsageCounts[lhs.id] ?? 0
                 let rhsCount = skillUsageCounts[rhs.id] ?? 0
                 if lhsCount != rhsCount {
@@ -2803,6 +2827,42 @@ final class DesktopClient: Identifiable {
                 }
                 return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
             }
+    }
+
+    // Re-reads desktop settings (`app-state`) so skill pinning, modes, and trigger stay current.
+    func refreshDefaults(minimumInterval: TimeInterval = 1) {
+        guard isConnected else { return }
+        guard !isLoadingDefaults else { return }
+        guard Date().timeIntervalSince(lastDefaultsFetch) >= minimumInterval else { return }
+        isLoadingDefaults = true
+        let current = generation
+        lastDefaultsFetch = Date()
+        Task { [weak self] in
+            guard let self else { return }
+            var value: JSONValue?
+            if current == self.generation, self.isConnected {
+                value = try? await self.call("kvstore:get", ["app-state"])
+            }
+            self.applyDefaults(value, generation: current)
+        }
+    }
+
+    // Refreshes desktop skill settings (pinning, modes, trigger) and usage counts when opening a skill list.
+    func refreshSkillSettings() {
+        guard isConnected, !isLoadingDefaults else { return }
+        guard Date().timeIntervalSince(lastDefaultsFetch) >= 1 else { return }
+        refreshDefaults(minimumInterval: 0)
+        refreshSkillUsage()
+    }
+
+    private func applyDefaults(_ value: JSONValue?, generation current: Int) {
+        guard current == generation else { return }
+        isLoadingDefaults = false
+        guard let value, !value.isNull else { return }
+        let next = RemoteDefaults(appState: value)
+        if next != defaults {
+            defaults = next
+        }
     }
 
     // Re-reads usage counts from the desktop's skill metrics (desktop `fetchUsageCounts`).
@@ -2836,7 +2896,10 @@ final class DesktopClient: Identifiable {
             var counts: [String: Int] = [:]
             for item in topSkills {
                 guard let name = item["name"]?.stringValue, let count = item["count"]?.doubleValue else { continue }
-                counts[name.lowercased()] = Int(count)
+                let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !key.isEmpty {
+                    counts[key] = Int(count)
+                }
             }
             // Like the desktop store, keep local counts that the metrics have not caught up with yet.
             skillUsageCounts = counts.merging(skillUsageCounts, uniquingKeysWith: max)
@@ -2851,6 +2914,7 @@ final class DesktopClient: Identifiable {
     // the app agent skills, the user's config folder and the project's `.cpa/skills`.
     func loadSkills(projectPath: String?) async {
         guard isConnected else { return }
+        refreshDefaults()
         let key = projectPath ?? ""
         let current = generation
         // A newer scan of the same folder supersedes this one.

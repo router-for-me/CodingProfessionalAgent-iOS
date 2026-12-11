@@ -367,6 +367,9 @@ private struct ThreadContent: View {
                         commands: commands,
                         skills: skills,
                         skillTrigger: client.defaults.skillTrigger,
+                        onRefreshSkills: {
+                            client.refreshSkillSettings()
+                        },
                         onAttach: {
                             showsAttachmentMenu = true
                         },
@@ -461,6 +464,9 @@ private struct ThreadContent: View {
                                 draft: $editDraft,
                                 skills: skills,
                                 skillTrigger: client.defaults.skillTrigger,
+                                onRefreshSkills: {
+                                    client.refreshSkillSettings()
+                                },
                                 isSubmitting: isSubmittingEdit,
                                 canSubmit: canEdit,
                                 onCancel: cancelEdit,

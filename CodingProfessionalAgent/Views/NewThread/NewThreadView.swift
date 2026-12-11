@@ -131,6 +131,9 @@ struct NewThreadView: View {
                 commands: commands,
                 skills: skills,
                 skillTrigger: skillTrigger,
+                onRefreshSkills: {
+                    client?.refreshSkillSettings()
+                },
                 onAttach: {
                     showsAttachmentMenu = true
                 },

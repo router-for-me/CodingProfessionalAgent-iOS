@@ -117,6 +117,7 @@ struct UserMessageEditor: View {
     @Binding var draft: ComposerDraft
     let skills: [RemoteSkill]
     let skillTrigger: SkillTrigger
+    var onRefreshSkills: () -> Void = {}
     let isSubmitting: Bool
     // False while the edit cannot be sent, e.g. during a run or while disconnected.
     let canSubmit: Bool
@@ -129,6 +130,7 @@ struct UserMessageEditor: View {
         let menuItems = isFocused
             ? ComposerMenu.items(for: draft, commands: [], skills: skills, trigger: skillTrigger)
             : []
+        let isSkillMenuActive = isFocused && ComposerMenu.isSkillMenuActive(for: draft, trigger: skillTrigger)
         VStack(alignment: .trailing, spacing: 12) {
             ComposerTextView(draft: $draft, isFocused: $isFocused, maxLines: 8, skillTrigger: skillTrigger) {
                 guard let first = menuItems.first else { return false }
@@ -172,6 +174,17 @@ struct UserMessageEditor: View {
         .onAppear {
             // The list may keep this view's state from an earlier edit, when focus was given up.
             isFocused = true
+            onRefreshSkills()
+        }
+        .onChange(of: isFocused) { _, focused in
+            if focused {
+                onRefreshSkills()
+            }
+        }
+        .onChange(of: isSkillMenuActive) { _, active in
+            if active {
+                onRefreshSkills()
+            }
         }
     }
 

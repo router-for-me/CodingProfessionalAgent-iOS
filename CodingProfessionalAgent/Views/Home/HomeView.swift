@@ -150,6 +150,9 @@ struct HomeView: View {
                         commands: composerCommands,
                         skills: composerSkills,
                         skillTrigger: composerSkillTrigger,
+                        onRefreshSkills: {
+                            composerClient?.refreshSkillSettings()
+                        },
                         onSubmit: startThreadFromComposer
                     )
                         .padding(.horizontal, 38)

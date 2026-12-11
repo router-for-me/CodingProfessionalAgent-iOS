@@ -63,9 +63,24 @@ struct ComposerMenuItem: Identifiable {
         case .skill(let skill): "skill:\(skill.id)"
         }
     }
+
+    var isPinned: Bool {
+        switch target {
+        case .command: false
+        case .skill(let skill): skill.isPinned
+        }
+    }
 }
 
 enum ComposerMenu {
+    // True when the caret is positioned inside an active skill trigger token.
+    static func isSkillMenuActive(for draft: ComposerDraft, trigger: SkillTrigger) -> Bool {
+        if draft.slashQuery != nil {
+            return trigger == .slash
+        }
+        return draft.skillQuery(trigger: trigger) != nil
+    }
+
     // Suggestions for the token being typed: "/" at the start of the draft or the skill trigger before
     // the caret. With the "/" trigger, skills join the command menu like the desktop composer.
     static func items(
@@ -88,12 +103,13 @@ enum ComposerMenu {
     }
 
     // The desktop's "/" menu matches skill names by prefix, its "$" and "#" menus by substring.
+    // Pinned skills stay ahead of unpinned skills while preserving relative order within each group.
     private static func matchingSkills(_ skills: [RemoteSkill], query: String, trigger: SkillTrigger) -> [ComposerMenuItem] {
-        skills
-            .filter { skill in
-                let name = skill.name.lowercased()
-                return query.isEmpty || (trigger == .slash ? name.hasPrefix(query) : name.contains(query))
-            }
+        let matched = skills.filter { skill in
+            let name = skill.name.lowercased()
+            return query.isEmpty || (trigger == .slash ? name.hasPrefix(query) : name.contains(query))
+        }
+        return (matched.filter(\.isPinned) + matched.filter { !$0.isPinned })
             .map { ComposerMenuItem(target: .skill($0)) }
     }
 
@@ -122,10 +138,12 @@ enum ComposerMenu {
 
 // Floating card shown above the composer; the first row is the one picked by the return key.
 struct ComposerSuggestionMenu: View {
+    @Environment(\.locale) private var locale
     let items: [ComposerMenuItem]
     let onSelect: (ComposerMenuItem) -> Void
 
     var body: some View {
+        let _ = locale
         ScrollView {
             VStack(spacing: 0) {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
@@ -135,6 +153,8 @@ struct ComposerSuggestionMenu: View {
                         ComposerMenuRow(item: item, isActive: index == 0)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("composer-menu-\(item.id)")
+                    .accessibilityValue(item.isPinned ? L10n.Composer.skillPinned : "")
                 }
             }
             .padding(7)
@@ -148,6 +168,7 @@ struct ComposerSuggestionMenu: View {
 }
 
 private struct ComposerMenuRow: View {
+    @Environment(\.locale) private var locale
     let item: ComposerMenuItem
     let isActive: Bool
 
@@ -182,6 +203,7 @@ private struct ComposerMenuRow: View {
     }
 
     var body: some View {
+        let _ = locale
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: systemImage)
                 .font(.system(size: 18))
@@ -201,10 +223,19 @@ private struct ComposerMenuRow: View {
                 }
             }
             Spacer(minLength: 8)
-            Text(kind)
-                .font(.system(size: 13))
-                .foregroundStyle(Color.secondary)
-                .padding(.top, 1)
+            HStack(spacing: 4) {
+                if item.isPinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.skillChip)
+                        .accessibilityHidden(true)
+                }
+                Text(kind)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.secondary)
+            }
+            .fixedSize()
+            .padding(.top, 1)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 10)
