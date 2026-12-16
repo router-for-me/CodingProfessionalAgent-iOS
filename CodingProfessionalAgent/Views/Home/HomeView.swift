@@ -35,6 +35,40 @@ private struct ClientThread: Identifiable {
     }
 }
 
+// A Bot addressed through the desktop that hosts it.
+struct BotTarget: Identifiable, Hashable {
+    let clientId: UUID
+    let botId: String
+
+    var id: String {
+        "\(clientId.uuidString)/\(botId)"
+    }
+}
+
+// A Bot with its desktop, for lists that mix desktops.
+private struct ClientBot: Identifiable {
+    let client: DesktopClient
+    let bot: RemoteBot
+
+    var id: String {
+        "\(client.id.uuidString)/\(bot.id)"
+    }
+}
+
+private enum BotFormTarget: Identifiable, Equatable {
+    case create(defaultClientId: UUID?)
+    case edit(clientId: UUID, botId: String)
+
+    var id: String {
+        switch self {
+        case .create(let clientId):
+            "create-\(clientId?.uuidString ?? "any")"
+        case .edit(let clientId, let botId):
+            "edit-\(clientId.uuidString)/\(botId)"
+        }
+    }
+}
+
 struct HomeView: View {
     @Environment(Router.self) private var router
     @Environment(ConnectionStore.self) private var store
@@ -57,12 +91,15 @@ struct HomeView: View {
     @State private var removalTarget: ProjectTarget?
     @State private var editingProject: ProjectTarget?
     @State private var worktreeTarget: ThreadTarget?
-    // Thread opened once the worktree sheet has been dismissed.
+    @State private var botFormTarget: BotFormTarget?
+    @State private var deletingBotTarget: BotTarget?
+    // Thread opened once a sheet (search, worktree fork, or Bot creation) has been dismissed.
     @State private var pendingRoute: Route?
     @State private var errorMessage: String?
     @State private var navigationWidth: CGFloat = 0
 
     private let collapsedThreadLimit = 5
+    private static let botsCollapseKey = "__cpa_bots_section__"
 
     private var clients: [DesktopClient] {
         store.enabledClients
@@ -209,6 +246,38 @@ struct HomeView: View {
                     }
                 }
             }
+            .sheet(item: $botFormTarget, onDismiss: openPendingRoute) { target in
+                switch target {
+                case .create(let defaultClientId):
+                    let navRevision = router.externalNavigationRevision
+                    BotFormSheet(mode: .create(
+                        clients: botCapableClients,
+                        defaultClientId: defaultClientId
+                    ) { clientId, sessionId in
+                        // Only navigate to the newly created Bot if this sheet is still active
+                        // and no external navigation (e.g. notification tap) superseded it.
+                        guard botFormTarget == target,
+                              router.externalNavigationRevision == navRevision,
+                              router.path.isEmpty
+                        else { return }
+                        pendingRoute = .thread(connectionId: clientId, sessionId: sessionId)
+                        botFormTarget = nil
+                    })
+                case .edit(let clientId, let botId):
+                    if let client = store.client(for: clientId), let bot = client.bot(id: botId) {
+                        BotFormSheet(mode: .edit(client: client, bot: bot))
+                    }
+                }
+            }
+            .alert(L10n.Bot.deleteTitle, isPresented: isPresented($deletingBotTarget), presenting: deletingBotTarget) { target in
+                Button(L10n.Common.cancel, role: .cancel) {}
+                Button(L10n.Bot.deleteConfirm, role: .destructive) {
+                    deleteBot(target)
+                }
+            } message: { target in
+                let botName = store.client(for: target.clientId)?.bot(id: target.botId)?.name ?? ""
+                Text(L10n.Bot.deleteDescription(botName))
+            }
             .alert(L10n.Home.renameChat, isPresented: isPresented($renameTarget), presenting: renameTarget) { target in
                 TextField(L10n.Common.title, text: $renameText)
                 Button(L10n.Common.cancel, role: .cancel) {}
@@ -243,6 +312,8 @@ struct HomeView: View {
                 showsAddConnectionDialog = false
                 editingProject = nil
                 worktreeTarget = nil
+                botFormTarget = nil
+                deletingBotTarget = nil
                 renameTarget = nil
                 removalTarget = nil
                 errorMessage = nil
@@ -305,6 +376,10 @@ struct HomeView: View {
                 showsSettings = true
             }
         } else {
+            if !botCapableClients.isEmpty {
+                botSection
+            }
+
             // Pinned conversations leave their projects for a section of their own, as on the desktop.
             let pinned = pinnedThreads
             if !pinned.isEmpty {
@@ -338,6 +413,200 @@ struct HomeView: View {
 
     private var showsDevice: Bool {
         filter == .all && visibleClients.count > 1
+    }
+
+    private var botCapableClients: [DesktopClient] {
+        visibleClients.filter { $0.isConnected && $0.isBotSectionVisible }
+    }
+
+    private var visibleBots: [ClientBot] {
+        botCapableClients
+            .flatMap { client in
+                client.bots.map { ClientBot(client: client, bot: $0) }
+            }
+            .sorted { lhs, rhs in
+                if lhs.bot.createdAt != rhs.bot.createdAt {
+                    return lhs.bot.createdAt > rhs.bot.createdAt
+                }
+                return lhs.bot.id < rhs.bot.id
+            }
+    }
+
+    @ViewBuilder
+    private var botSection: some View {
+        let isCollapsed = collapsedGroups.contains(Self.botsCollapseKey)
+        let bots = visibleBots
+        let defaultClientId: UUID? = {
+            if case .device(let id) = filter {
+                return id
+            }
+            return botCapableClients.first?.id
+        }()
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.snappy) {
+                        toggleCollapsed(Self.botsCollapseKey)
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(L10n.Bot.sidebarTitle)
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        if !bots.isEmpty {
+                            Text("\(bots.count)")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Theme.chipBackground, in: Capsule())
+                        }
+                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                    }
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(isCollapsed ? L10n.Home.collapsed : L10n.Home.expanded)
+
+                Button {
+                    pendingRoute = nil
+                    botFormTarget = .create(defaultClientId: defaultClientId)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, -10)
+                .accessibilityLabel(L10n.Bot.createAction)
+            }
+            .frame(height: 48)
+            .padding(.horizontal, 20)
+
+            if !isCollapsed {
+                if bots.isEmpty {
+                    Button {
+                        pendingRoute = nil
+                        botFormTarget = .create(defaultClientId: defaultClientId)
+                    } label: {
+                        Text(L10n.Bot.emptyCta)
+                            .font(.system(size: 15))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                                    .foregroundStyle(Color(.separator))
+                            }
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 10)
+                } else {
+                    ForEach(bots) { item in
+                        botRow(
+                            client: item.client,
+                            bot: item.bot,
+                            detail: showsDevice ? item.client.connection.displayName : nil
+                        )
+                    }
+                    .padding(.bottom, 6)
+                }
+            }
+        }
+    }
+
+    private func botRow(client: DesktopClient, bot: RemoteBot, detail: String?) -> some View {
+        let session = client.session(id: bot.sessionId)
+        let unread = session?.unread ?? .read
+        let isUnread = unread != .read
+        let statusAccessibility: String? = {
+            if bot.isPausedByFailure {
+                return L10n.Bot.statusPausedFailure
+            }
+            if bot.isPaused {
+                return L10n.Bot.statusPaused
+            }
+            return nil
+        }()
+        let accessibilityLabel = [
+            bot.name,
+            detail,
+            statusAccessibility,
+            isUnread ? (unread == .error ? L10n.Home.unreadError : L10n.Home.unread) : nil,
+        ]
+        .compactMap { $0 }
+        .joined(separator: L10n.Home.accessibilityListSeparator)
+
+        return HStack(spacing: 10) {
+            if bot.isPausedByFailure {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.orange)
+                    .frame(width: 20)
+            } else if bot.isPaused {
+                Image(systemName: "pause.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20)
+            }
+            Text(bot.name)
+                .font(.system(size: 17))
+                .lineLimit(1)
+            if let detail {
+                Text(detail)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            if isUnread {
+                Circle()
+                    .fill(unread == .error ? Color.red : Color.blue)
+                    .frame(width: 8, height: 8)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+        .padding(.horizontal, 20)
+        .rowMenu(accessibilityLabel) {
+            router.push(.thread(connectionId: client.id, sessionId: bot.sessionId))
+        } menu: {
+            botMenu(client: client, bot: bot)
+        }
+    }
+
+    @ViewBuilder
+    private func botMenu(client: DesktopClient, bot: RemoteBot) -> some View {
+        Button(
+            bot.isPaused ? L10n.Bot.resume : L10n.Bot.pause,
+            systemImage: bot.isPaused ? "play.circle" : "pause.circle"
+        ) {
+            perform {
+                if bot.isPaused {
+                    _ = try await client.resumeBot(id: bot.id)
+                } else {
+                    _ = try await client.pauseBot(id: bot.id)
+                }
+            }
+        }
+        Button(L10n.Bot.edit, systemImage: "pencil") {
+            botFormTarget = .edit(clientId: client.id, botId: bot.id)
+        }
+        Section {
+            Button(L10n.Bot.delete, systemImage: "trash", role: .destructive) {
+                deletingBotTarget = BotTarget(clientId: client.id, botId: bot.id)
+            }
+        }
     }
 
     private var pinnedThreads: [ClientThread] {
@@ -440,24 +709,18 @@ struct HomeView: View {
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
-                // The uncategorized group has no menu.
-                if let project {
-                    header
-                        .rowMenu(
-                            showsDevice ? "\(title)\(L10n.Home.accessibilityListSeparator)\(client.connection.displayName)" : title,
-                            value: isCollapsed ? L10n.Home.collapsed : L10n.Home.expanded,
-                            action: toggle
-                        ) {
+                header
+                    .rowMenu(
+                        showsDevice ? "\(title)\(L10n.Home.accessibilityListSeparator)\(client.connection.displayName)" : title,
+                        value: isCollapsed ? L10n.Home.collapsed : L10n.Home.expanded,
+                        action: toggle
+                    ) {
+                        if let project {
                             projectMenu(client: client, project: project)
+                        } else {
+                            uncategorizedMenu(client: client)
                         }
-                } else {
-                    Button(action: toggle) {
-                        header
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityValue(isCollapsed ? L10n.Home.collapsed : L10n.Home.expanded)
-                }
 
                 Button {
                     router.push(.newThread(NewThreadContext(connectionId: client.id, projectId: project?.id)))
@@ -547,17 +810,32 @@ struct HomeView: View {
     @ViewBuilder
     private func projectMenu(client: DesktopClient, project: RemoteProject) -> some View {
         let target = ProjectTarget(clientId: client.id, projectId: project.id)
+        let hasActiveSessions = !client.activeGroupSessions(projectId: project.id).isEmpty
         Button(project.pinned ? L10n.Project.unpin : L10n.Project.pin, systemImage: project.pinned ? "pin.slash" : "pin") {
             perform {
                 try await client.setProjectPinned(id: project.id, pinned: !project.pinned)
             }
         }
+        Button(L10n.Project.archiveAllCompleted, systemImage: "archivebox") {
+            archiveAllCompleted(client: client, projectId: project.id)
+        }
+        .disabled(!hasActiveSessions)
         Button(L10n.Project.edit, systemImage: "gearshape") {
             editingProject = target
         }
         Button(L10n.Project.remove, systemImage: "xmark", role: .destructive) {
             removalTarget = target
         }
+    }
+
+    // Long-press menu of the uncategorized group (mirrors desktop `SidebarSessionList`).
+    @ViewBuilder
+    private func uncategorizedMenu(client: DesktopClient) -> some View {
+        let hasActiveSessions = !client.activeGroupSessions(projectId: nil).isEmpty
+        Button(L10n.Project.archiveAllCompleted, systemImage: "archivebox") {
+            archiveAllCompleted(client: client, projectId: nil)
+        }
+        .disabled(!hasActiveSessions)
     }
 
     // Long-press menu of a conversation row (desktop conversation context menu).
@@ -698,6 +976,26 @@ struct HomeView: View {
         guard let client = store.client(for: target.clientId) else { return }
         perform(failure: L10n.Project.removeFailed) {
             try await client.removeProject(id: target.projectId)
+        }
+    }
+
+    private func archiveAllCompleted(client: DesktopClient, projectId: String?) {
+        Task {
+            let result = await client.archiveAllCompletedSessions(projectId: projectId)
+            if result.succeededIds.isEmpty {
+                notice = projectId != nil
+                    ? L10n.Project.archiveAllCompletedNone
+                    : L10n.Project.archiveAllCompletedNoneUncategorized
+            } else {
+                notice = L10n.Project.archiveAllCompletedSuccess(result.succeededIds.count)
+            }
+        }
+    }
+
+    private func deleteBot(_ target: BotTarget) {
+        guard let client = store.client(for: target.clientId) else { return }
+        perform {
+            try await client.deleteBot(id: target.botId)
         }
     }
 

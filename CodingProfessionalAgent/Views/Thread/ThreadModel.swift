@@ -104,6 +104,10 @@ final class ThreadModel {
     // snapshots (e.g. its outcome was missed), which show the desktop's history as it is.
     private static let pendingEditTimeout: Duration = .seconds(20)
 
+    // Latched so deleting a Bot never downgrades this conversation into regular rendering
+    // and exposes internal wakeup prompts or internal tool calls.
+    private var latchedIsBotSession = false
+
     init(
         client: DesktopClient,
         sessionId: String,
@@ -114,6 +118,7 @@ final class ThreadModel {
         self.sessionId = sessionId
         self.subAgent = subAgent
         self.graceConfig = graceConfiguration
+        self.latchedIsBotSession = subAgent == nil && client.isBotSession(sessionId)
         if !client.isConnected {
             if !client.connection.isEnabled {
                 isLoading = false
@@ -130,6 +135,14 @@ final class ThreadModel {
 
     var session: RemoteSession? {
         client.session(id: sessionId)
+    }
+
+    var bot: RemoteBot? {
+        subAgent == nil ? client.bot(forSessionId: sessionId) : nil
+    }
+
+    var isBotSession: Bool {
+        subAgent == nil && (latchedIsBotSession || client.isBotSession(sessionId))
     }
 
     var subAgentRecord: SubAgentRecord? {
@@ -155,7 +168,7 @@ final class ThreadModel {
 
     // Whether the conversation is paused/interrupted and can be continued (desktop `canResume`).
     var canResume: Bool {
-        guard subAgent == nil, !isRunning, !isTurnCompleted else { return false }
+        guard subAgent == nil, !isBotSession, !isRunning, !isTurnCompleted else { return false }
         return isSessionResumable || wasStopped
     }
 
@@ -253,8 +266,8 @@ final class ThreadModel {
         } else {
             scheduleReload(delay: 0, authoritative: true)
         }
-        // Questions are only asked by top-level runs.
-        if subAgent == nil {
+        // Questions are only asked by non-Bot top-level runs (desktop removed `ask` from Bots).
+        if subAgent == nil && !isBotSession {
             startAskMonitor()
         }
     }
@@ -281,30 +294,40 @@ final class ThreadModel {
         skillReferences: [SkillReference],
         images: [PromptImage] = []
     ) async throws {
+        guard !isDeleted else {
+            throw DesktopClientError.remote(L10n.Thread.deletedMessage)
+        }
         wasStopped = false
         let entryId = UUID().uuidString.lowercased()
         let now = Date().milliseconds
         let session = self.session
+        let isBot = isBotSession
+        let botRecord = bot
+        let optimisticPending: String? = isRunning
+            ? (isBot ? FollowUpStatus.queue.rawValue : FollowUpStatus.pending.rawValue)
+            : nil
         upsert(ConversationEntry(
             localUserEntryId: entryId,
             text: text,
             createdAt: now,
-            pendingStatus: isRunning ? FollowUpStatus.pending.rawValue : nil,
+            pendingStatus: optimisticPending,
             skillReferences: skillReferences,
-            images: images
+            images: images,
+            visibility: isBot ? "visible" : nil
         ))
         let request = DelegateRunRequest(
             sessionId: sessionId,
             text: text,
-            projectId: session?.projectId,
-            branch: session?.branch,
-            modelId: session?.modelId,
-            reasoningEffort: session?.reasoningEffort,
-            speed: session?.speed,
+            projectId: isBot ? nil : session?.projectId,
+            branch: isBot ? nil : session?.branch,
+            modelId: isBot ? (botRecord?.modelId ?? session?.modelId) : session?.modelId,
+            reasoningEffort: isBot ? (botRecord?.reasoningEffort ?? session?.reasoningEffort) : session?.reasoningEffort,
+            speed: isBot ? nil : session?.speed,
             userEntryId: entryId,
             userEntryCreatedAt: now,
             skillReferences: skillReferences,
-            images: images
+            images: images,
+            followUpMode: isBot ? FollowUpStatus.queue.rawValue : nil
         )
         do {
             try await client.delegateRun(request)
@@ -319,6 +342,9 @@ final class ThreadModel {
     // everything after the prompt and runs again from it. Only offered while no run is active.
     // The desktop only queues the request here; `failedEdit` reports an edit whose run never started.
     func edit(entryId: String, text: String, skillReferences: [SkillReference]) async throws {
+        guard !isDeleted else {
+            throw DesktopClientError.remote(L10n.Thread.deletedMessage)
+        }
         guard subAgent == nil, !isRunning else {
             throw DesktopClientError.remote(L10n.ErrorMessage.editWhileRunning)
         }
@@ -342,20 +368,23 @@ final class ThreadModel {
             droppedIds: Set(entries[(index + 1)...].map(\.id)).union(previousEdit?.droppedIds ?? [])
         )
         applyPendingEdit()
+        let isBot = isBotSession
+        let botRecord = bot
         do {
             try await client.delegateRun(DelegateRunRequest(
                 sessionId: sessionId,
                 text: text,
-                projectId: session?.projectId,
-                branch: session?.branch,
-                modelId: session?.modelId,
-                reasoningEffort: session?.reasoningEffort,
-                speed: session?.speed,
+                projectId: isBot ? nil : session?.projectId,
+                branch: isBot ? nil : session?.branch,
+                modelId: isBot ? (botRecord?.modelId ?? session?.modelId) : session?.modelId,
+                reasoningEffort: isBot ? (botRecord?.reasoningEffort ?? session?.reasoningEffort) : session?.reasoningEffort,
+                speed: isBot ? nil : session?.speed,
                 userEntryId: entryId,
                 userEntryCreatedAt: now,
                 skillReferences: skillReferences,
                 editMessageId: entryId,
-                requestId: "edit-\(UUID().uuidString.lowercased())"
+                requestId: "edit-\(UUID().uuidString.lowercased())",
+                followUpMode: isBot ? FollowUpStatus.queue.rawValue : nil
             ))
         } catch {
             // The request may still have arrived: an edit the desktop already reported on stays.
@@ -785,7 +814,13 @@ final class ThreadModel {
             subAgentWasRunning = running
         case "session:deleted":
             if eventSessionId == sessionId {
-                isDeleted = true
+                markDeleted()
+            }
+        case "bot:abort-run":
+            if eventSessionId == sessionId {
+                runningToolCallIds.removeAll()
+                toolDetails.removeAll()
+                scheduleReload(delay: 0.4, authoritative: false)
             }
         case "ask:state-changed":
             // Defensive: current desktop builds only deliver this to capability subscribers.
@@ -795,7 +830,19 @@ final class ThreadModel {
         case DesktopEvent.stateChanged:
             handleClientStateChange()
         case DesktopEvent.synced:
-            scheduleReload(delay: 0, authoritative: true)
+            if subAgent == nil && client.isBotSession(sessionId) {
+                latchedIsBotSession = true
+            }
+            if latchedIsBotSession
+                && client.hasSynced
+                && client.supportsBots
+                && client.bot(forSessionId: sessionId) == nil
+                && client.session(id: sessionId) == nil
+            {
+                markDeleted()
+            } else {
+                scheduleReload(delay: 0, authoritative: true)
+            }
         default:
             break
         }
@@ -887,10 +934,33 @@ final class ThreadModel {
             wasStopped = false
             cleanUnfinishedAssistantEntry()
         case "error":
-            lastRunError = event["message"]?.stringValue
+            let message = event["message"]?.stringValue
+            let preflightCode = event["preflightCode"]?.stringValue
+            let isEnhancementError = DesktopClient.isBotEnhancementFailure(preflightCode)
+            let isSilentBackground = isBotSession
+                && !isEnhancementError
+                && BotProjection.isSilentInternalTurn(entries: entries, isRunActive: true)
+            if !isSilentBackground {
+                lastRunError = message
+            }
         default:
             break
         }
+    }
+
+    private func markDeleted() {
+        isDeleted = true
+        entries.removeAll()
+        runningToolCallIds.removeAll()
+        toolDetails.removeAll()
+        unpersistedIds.removeAll()
+        removedEntryIds.removeAll()
+        updatedDuringReload = nil
+        pendingEdit = nil
+        pendingEditExpiry?.cancel()
+        pendingEditExpiry = nil
+        lastRunError = nil
+        clearAsk()
     }
 
     // Gives up on an edit the desktop has not started in time (still queued, or its outcome was missed):

@@ -404,6 +404,10 @@ enum L10n {
         static func removeConfirmNamed(_ name: String) -> String { L10n.format("project.removeConfirmNamed", name) }
         static var removeConfirmMessage: String { L10n.string("project.removeConfirmMessage") }
         static var removeFailed: String { L10n.string("project.removeFailed") }
+        static var archiveAllCompleted: String { L10n.string("project.archiveAllCompleted") }
+        static var archiveAllCompletedNone: String { L10n.string("project.archiveAllCompletedNone") }
+        static var archiveAllCompletedNoneUncategorized: String { L10n.string("project.archiveAllCompletedNoneUncategorized") }
+        static func archiveAllCompletedSuccess(_ count: Int) -> String { L10n.format("project.archiveAllCompletedSuccess", count) }
     }
 
     enum Worktree {
@@ -561,6 +565,7 @@ enum L10n {
 
     enum Turn {
         static var buildingSystemPrompt: String { L10n.string("turn.buildingSystemPrompt") }
+        static var backgroundProcessing: String { L10n.string("turn.backgroundProcessing") }
         static func processing(_ time: String) -> String { L10n.format("turn.processing", time) }
         static func interrupted(_ time: String) -> String { L10n.format("turn.interrupted", time) }
         static var interruptedBare: String { L10n.string("turn.interruptedBare") }
@@ -649,6 +654,39 @@ enum L10n {
         static var liveActivityPerComputer: String { L10n.string("model.liveActivity.perComputer") }
         static var liveActivityPerTask: String { L10n.string("model.liveActivity.perTask") }
         static var liveActivityOff: String { L10n.string("model.liveActivity.off") }
+    }
+
+    enum Bot {
+        static var sidebarTitle: String { L10n.string("bot.sidebar.title") }
+        static var emptyCta: String { L10n.string("bot.sidebar.emptyCta") }
+        static var statusRunning: String { L10n.string("bot.status.running") }
+        static var statusActive: String { L10n.string("bot.status.active") }
+        static var statusPaused: String { L10n.string("bot.status.paused") }
+        static var statusPausedFailure: String { L10n.string("bot.status.pausedFailure") }
+        static func statusPausedErrorDetail(_ error: String) -> String { L10n.format("bot.status.pausedErrorDetail", error) }
+        static func statusNextTrigger(_ time: String) -> String { L10n.format("bot.status.nextTrigger", time) }
+        static var createAction: String { L10n.string("bot.actions.create") }
+        static var pause: String { L10n.string("bot.actions.pause") }
+        static var resume: String { L10n.string("bot.actions.resume") }
+        static var edit: String { L10n.string("bot.actions.edit") }
+        static var delete: String { L10n.string("bot.actions.delete") }
+        static var createTitle: String { L10n.string("bot.form.createTitle") }
+        static var editTitle: String { L10n.string("bot.form.editTitle") }
+        static var desktopLabel: String { L10n.string("bot.form.desktopLabel") }
+        static var nameLabel: String { L10n.string("bot.form.nameLabel") }
+        static var namePlaceholder: String { L10n.string("bot.form.namePlaceholder") }
+        static var modelLabel: String { L10n.string("bot.form.modelLabel") }
+        static var reasoningLabel: String { L10n.string("bot.form.reasoningLabel") }
+        static var systemPromptLabel: String { L10n.string("bot.form.systemPromptLabel") }
+        static var systemPromptPlaceholder: String { L10n.string("bot.form.systemPromptPlaceholder") }
+        static var nameRequired: String { L10n.string("bot.form.nameRequired") }
+        static var modelRequired: String { L10n.string("bot.form.modelRequired") }
+        static var serviceUnavailable: String { L10n.string("bot.form.serviceUnavailable") }
+        static var createButton: String { L10n.string("bot.form.createButton") }
+        static var saveButton: String { L10n.string("bot.form.saveButton") }
+        static var deleteTitle: String { L10n.string("bot.delete.title") }
+        static func deleteDescription(_ name: String) -> String { L10n.format("bot.delete.description", name) }
+        static var deleteConfirm: String { L10n.string("bot.delete.confirm") }
     }
 
     enum ErrorMessage {

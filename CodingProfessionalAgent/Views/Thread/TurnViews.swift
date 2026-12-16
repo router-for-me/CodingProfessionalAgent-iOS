@@ -368,3 +368,151 @@ struct Shimmer: ViewModifier {
         }
     }
 }
+
+// MARK: - Bot Assistant Bubble
+
+// Left-aligned chat bubble rendered for Bot sessions (mirrors desktop `BotMessageBubble` + `BotNotifyCard`).
+// Hides turn headers, thinking blocks, internal tool stacks, sub-agent pills, and fork actions.
+struct BotAssistantTurnView: View {
+    @Environment(\.locale) private var locale
+    let turn: AssistantTurn
+    let wrapLines: Bool
+
+    private static let zhFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日 HH:mm"
+        return formatter
+    }()
+
+    private static let enFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.dateFormat = "MMM d, HH:mm"
+        return formatter
+    }()
+
+    private var activeFormatter: DateFormatter {
+        L10n.currentLanguage == .simplifiedChinese ? Self.zhFormatter : Self.enFormatter
+    }
+
+    var body: some View {
+        let _ = locale
+        let segments = BotProjection.extractBodySegments(messages: turn.messages, of: turn)
+        let hasError = turn.status == .error || !(turn.errorMessage ?? "").isBlank
+        let showProcessing = turn.isLive && segments.isEmpty
+        let copyableText = Self.copyableText(for: segments, errorMessage: hasError ? turn.errorMessage : nil)
+        let timestamp = turn.completedAt ?? turn.messages.last?.createdAt ?? 0
+
+        if !segments.isEmpty || hasError || showProcessing {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(segments) { segment in
+                            switch segment {
+                            case .text(_, let text):
+                                MarkdownText(text: text, wrapCode: wrapLines)
+                            case .notify(_, _, let message):
+                                MarkdownText(text: message, wrapCode: wrapLines)
+                            case .ask(_, _, let question):
+                                MarkdownText(text: question, wrapCode: wrapLines)
+                            }
+                        }
+
+                        if hasError {
+                            Label(turn.errorMessage ?? L10n.Turn.generationFailed, systemImage: "exclamationmark.triangle")
+                                .font(.system(size: 15))
+                                .foregroundStyle(.red)
+                        }
+
+                        if showProcessing {
+                            BotProcessingIndicator()
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(Color(.separator), lineWidth: 0.5)
+                    }
+                    .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .contextMenu {
+                        if !copyableText.isEmpty {
+                            Button(L10n.Entry.copy, systemImage: "doc.on.doc") {
+                                UIPasteboard.general.string = copyableText
+                            }
+                            ShareLink(item: copyableText) {
+                                Label(L10n.Entry.shareEllipsis, systemImage: "square.and.arrow.up")
+                            }
+                        }
+                    }
+
+                    if !turn.isLive && (!segments.isEmpty || hasError) && timestamp > 0 {
+                        Text(activeFormatter.string(from: Date(timeIntervalSince1970: timestamp / 1000)))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 4)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Spacer(minLength: 48)
+            }
+        }
+    }
+
+    private static func copyableText(for segments: [BotBodySegment], errorMessage: String?) -> String {
+        var parts: [String] = segments.compactMap { segment in
+            switch segment {
+            case .text(_, let text):
+                text.isBlank ? nil : text
+            case .notify(_, _, let message):
+                message.isBlank ? nil : message
+            case .ask(_, _, let question):
+                question.isBlank ? nil : question
+            }
+        }
+        if let errorMessage, !errorMessage.isBlank {
+            parts.append(errorMessage)
+        }
+        return parts.joined(separator: "\n\n")
+    }
+}
+
+// Three-dot wave indicator shown inside a Bot bubble while awaiting its first visible reply.
+struct BotProcessingIndicator: View {
+    @Environment(\.locale) private var locale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let _ = locale
+        Group {
+            if reduceMotion {
+                HStack(spacing: 6) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        Circle()
+                            .fill(Color.secondary.opacity(0.6))
+                            .frame(width: 7, height: 7)
+                    }
+                }
+            } else {
+                TimelineView(.animation(minimumInterval: 1 / 30)) { context in
+                    let time = context.date.timeIntervalSinceReferenceDate
+                    HStack(spacing: 6) {
+                        ForEach(0..<3, id: \.self) { index in
+                            let phase = (time * 3.2 - Double(index) * 0.45).truncatingRemainder(dividingBy: .pi * 2)
+                            let wave = (sin(phase) + 1) / 2
+                            Circle()
+                                .fill(Color.secondary.opacity(0.35 + wave * 0.55))
+                                .frame(width: 7, height: 7)
+                                .scaleEffect(0.82 + wave * 0.28)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(height: 22)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L10n.Turn.backgroundProcessing)
+    }
+}

@@ -59,6 +59,7 @@ struct RemoteSession: Decodable, Identifiable, Hashable, Sendable {
     let id: String
     var projectId: String?
     var scheduleId: String?
+    var botId: String?
     var parentSessionId: String?
     var branch: String?
     var baseBranch: String?
@@ -78,8 +79,17 @@ struct RemoteSession: Decodable, Identifiable, Hashable, Sendable {
     var createdAt: Double
     var updatedAt: Double
 
-    // Top-level conversations shown in the project list.
+    var isBotSession: Bool {
+        !(botId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    // Top-level non-Bot conversations shown in the pinned, project, and uncategorized lists.
     var isVisibleInList: Bool {
+        parentSessionId == nil && (archivedAt ?? 0) <= 0 && !isBotSession
+    }
+
+    // Top-level non-archived conversations searchable in ChatSearch (includes Bot sessions).
+    var isSearchable: Bool {
         parentSessionId == nil && (archivedAt ?? 0) <= 0
     }
 
@@ -88,7 +98,7 @@ struct RemoteSession: Decodable, Identifiable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, projectId, scheduleId, parentSessionId, branch, baseBranch, title, pinned, unread, archivedAt, firstPromptAt
+        case id, projectId, scheduleId, botId, parentSessionId, branch, baseBranch, title, pinned, unread, archivedAt, firstPromptAt
         case modelId, reasoningEffort, speed, workLocation, worktreePath, environmentId, worktreeSetup
         case createdAt, updatedAt
     }
@@ -98,6 +108,7 @@ struct RemoteSession: Decodable, Identifiable, Hashable, Sendable {
         id = try container.decode(String.self, forKey: .id)
         projectId = try? container.decodeIfPresent(String.self, forKey: .projectId)
         scheduleId = try? container.decodeIfPresent(String.self, forKey: .scheduleId)
+        botId = try? container.decodeIfPresent(String.self, forKey: .botId)
         parentSessionId = try? container.decodeIfPresent(String.self, forKey: .parentSessionId)
         branch = try? container.decodeIfPresent(String.self, forKey: .branch)
         baseBranch = try? container.decodeIfPresent(String.self, forKey: .baseBranch)
@@ -271,6 +282,8 @@ struct ConversationEntry: Decodable, Identifiable, Hashable, Sendable {
     var pausedMs: Double?
     // Display data of a tool result, e.g. the nested calls of a code mode cell (`nestedTools`).
     var displayMetadata: JSONValue?
+    // Entry visibility ("visible" or "internal"), used by Bot sessions to hide background turns.
+    var visibility: String?
 
     init(
         localUserEntryId id: String,
@@ -278,7 +291,8 @@ struct ConversationEntry: Decodable, Identifiable, Hashable, Sendable {
         createdAt: Double,
         pendingStatus: String? = nil,
         skillReferences: [SkillReference] = [],
-        images: [PromptImage] = []
+        images: [PromptImage] = [],
+        visibility: String? = nil
     ) {
         self.id = id
         self.kind = .user
@@ -299,6 +313,7 @@ struct ConversationEntry: Decodable, Identifiable, Hashable, Sendable {
         self.completedAt = nil
         self.pausedMs = nil
         self.displayMetadata = nil
+        self.visibility = visibility
     }
 
     var text: String {
@@ -332,7 +347,7 @@ struct ConversationEntry: Decodable, Identifiable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, kind, createdAt, content, status, stopReason, errorMessage, usage
         case toolCallId, toolName, isError, interrupted, summary, pendingStatus, skillReferences
-        case completedAt, pausedMs, displayMetadata
+        case completedAt, pausedMs, displayMetadata, visibility
     }
 
     init(from decoder: Decoder) throws {
@@ -361,6 +376,7 @@ struct ConversationEntry: Decodable, Identifiable, Hashable, Sendable {
         completedAt = try? container.decodeIfPresent(Double.self, forKey: .completedAt)
         pausedMs = try? container.decodeIfPresent(Double.self, forKey: .pausedMs)
         displayMetadata = try? container.decodeIfPresent(JSONValue.self, forKey: .displayMetadata)
+        visibility = try? container.decodeIfPresent(String.self, forKey: .visibility)
     }
 }
 
@@ -553,6 +569,8 @@ struct RemoteDefaults: Equatable, Sendable {
     var skillTrigger = SkillTrigger.dollar
     // Normalized (trimmed, lowercased) skill names pinned in desktop settings (`settings.skills.pinnedSkills`).
     var pinnedSkills: Set<String> = []
+    // Global Bot feature toggle from desktop settings (`settings.bot.enabled`, defaults to true).
+    var botEnabled = true
 
     init() {}
 
@@ -613,6 +631,9 @@ struct RemoteDefaults: Equatable, Sendable {
                     }
                 }
             }
+        }
+        if let bot = settings["bot"], let enabled = bot["enabled"]?.boolValue {
+            botEnabled = enabled
         }
     }
 }
@@ -705,6 +726,8 @@ struct DelegateRunRequest: Sendable {
     var editMessageId: String?
     // The desktop skips request ids it already ran, so edits pass a fresh one.
     var requestId: String?
+    // Optional follow-up mode override ("queue" or "steer"); Bot sessions always queue follow-ups.
+    var followUpMode: String?
 
     var json: JSONValue {
         var object: [String: JSONValue] = [
@@ -733,6 +756,159 @@ struct DelegateRunRequest: Sendable {
         }
         if let editMessageId {
             object["editMessageId"] = .string(editMessageId)
+        }
+        if let followUpMode {
+            object["followUpMode"] = .string(followUpMode)
+        }
+        return .object(object)
+    }
+}
+
+// MARK: - Bot Models
+
+enum BotStatus: String, Decodable, Hashable, Sendable {
+    case active
+    case paused
+}
+
+enum BotPauseReason: String, Decodable, Hashable, Sendable {
+    case user
+    case consecutiveFailures = "consecutive_failures"
+}
+
+enum BotTriggerKind: String, Decodable, Hashable, Sendable {
+    case initial
+    case `self`
+    case fallback
+}
+
+// Autonomous background Bot persisted on the desktop (`BotItem` in `cpa.core.bot`).
+struct RemoteBot: Decodable, Identifiable, Hashable, Sendable {
+    let id: String
+    var name: String
+    var modelId: String
+    var reasoningEffort: String?
+    var systemPrompt: String
+    let sessionId: String
+    var status: BotStatus
+    var pauseReason: BotPauseReason?
+    var nextTriggerAt: Double?
+    var triggerKind: BotTriggerKind?
+    var triggerNote: String?
+    var activeClaimToken: String?
+    var activeClaimedAt: Double?
+    var timerSetInCurrentRun: Bool
+    var consecutiveFallbackFailures: Int
+    var lastRunAt: Double?
+    var lastError: String?
+    var promptRevision: Int?
+    var workingDirectory: String
+    var createdAt: Double
+    var updatedAt: Double
+
+    var isPaused: Bool {
+        status == .paused
+    }
+
+    var isPausedByFailure: Bool {
+        status == .paused && pauseReason == .consecutiveFailures
+    }
+
+    // Mirrors desktop `botStore.sortBots`: newest created first, then id ascending.
+    static func sorted(_ list: [RemoteBot]) -> [RemoteBot] {
+        list.sorted { lhs, rhs in
+            if lhs.createdAt != rhs.createdAt {
+                return lhs.createdAt > rhs.createdAt
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, modelId, reasoningEffort, systemPrompt, sessionId, status, pauseReason
+        case nextTriggerAt, triggerKind, triggerNote, activeClaimToken, activeClaimedAt
+        case timerSetInCurrentRun, consecutiveFallbackFailures, lastRunAt, lastError
+        case promptRevision, workingDirectory, createdAt, updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = (try? container.decodeIfPresent(String.self, forKey: .name)) ?? id
+        modelId = (try? container.decodeIfPresent(String.self, forKey: .modelId)) ?? ""
+        reasoningEffort = try? container.decodeIfPresent(String.self, forKey: .reasoningEffort)
+        systemPrompt = (try? container.decodeIfPresent(String.self, forKey: .systemPrompt)) ?? ""
+        sessionId = (try? container.decodeIfPresent(String.self, forKey: .sessionId)) ?? ""
+        let rawStatus = (try? container.decodeIfPresent(String.self, forKey: .status)) ?? "active"
+        status = BotStatus(rawValue: rawStatus) ?? .active
+        if let rawReason = try? container.decodeIfPresent(String.self, forKey: .pauseReason) {
+            pauseReason = BotPauseReason(rawValue: rawReason)
+        } else {
+            pauseReason = nil
+        }
+        nextTriggerAt = try? container.decodeIfPresent(Double.self, forKey: .nextTriggerAt)
+        if let rawTrigger = try? container.decodeIfPresent(String.self, forKey: .triggerKind) {
+            triggerKind = BotTriggerKind(rawValue: rawTrigger)
+        } else {
+            triggerKind = nil
+        }
+        triggerNote = try? container.decodeIfPresent(String.self, forKey: .triggerNote)
+        activeClaimToken = try? container.decodeIfPresent(String.self, forKey: .activeClaimToken)
+        activeClaimedAt = try? container.decodeIfPresent(Double.self, forKey: .activeClaimedAt)
+        timerSetInCurrentRun = (try? container.decodeIfPresent(Bool.self, forKey: .timerSetInCurrentRun)) ?? false
+        consecutiveFallbackFailures = (try? container.decodeIfPresent(Int.self, forKey: .consecutiveFallbackFailures)) ?? 0
+        lastRunAt = try? container.decodeIfPresent(Double.self, forKey: .lastRunAt)
+        lastError = try? container.decodeIfPresent(String.self, forKey: .lastError)
+        promptRevision = try? container.decodeIfPresent(Int.self, forKey: .promptRevision)
+        workingDirectory = (try? container.decodeIfPresent(String.self, forKey: .workingDirectory)) ?? ""
+        createdAt = (try? container.decodeIfPresent(Double.self, forKey: .createdAt)) ?? 0
+        updatedAt = (try? container.decodeIfPresent(Double.self, forKey: .updatedAt)) ?? createdAt
+    }
+}
+
+struct CreateBotRequest: Sendable {
+    var name: String
+    var modelId: String
+    var reasoningEffort: String?
+    var systemPrompt: String
+
+    var json: JSONValue {
+        var object: [String: JSONValue] = [
+            "name": .string(name),
+            "modelId": .string(modelId),
+            "systemPrompt": .string(systemPrompt),
+        ]
+        if let reasoningEffort, !reasoningEffort.isEmpty {
+            object["reasoningEffort"] = .string(reasoningEffort)
+        }
+        return .object(object)
+    }
+}
+
+struct UpdateBotRequest: Sendable {
+    var name: String?
+    var modelId: String?
+    // Outer nil omits the field; inner nil sends explicit JSON null to clear reasoning effort.
+    var reasoningEffort: String??
+    var systemPrompt: String?
+
+    var json: JSONValue {
+        var object: [String: JSONValue] = [:]
+        if let name {
+            object["name"] = .string(name)
+        }
+        if let modelId {
+            object["modelId"] = .string(modelId)
+        }
+        if let reasoningEffort {
+            if let value = reasoningEffort, !value.isEmpty {
+                object["reasoningEffort"] = .string(value)
+            } else {
+                object["reasoningEffort"] = .null
+            }
+        }
+        if let systemPrompt {
+            object["systemPrompt"] = .string(systemPrompt)
         }
         return .object(object)
     }

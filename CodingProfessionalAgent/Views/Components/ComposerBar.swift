@@ -108,6 +108,8 @@ struct ExpandedComposer: View {
     var modelName = ""
     // Relative position of the selected reasoning level, from the lowest (0) to the highest (1).
     var reasoningProgress: Double = 0
+    var showsModelControls = true
+    var allowsStopAndResume = true
     var onReasoning: () -> Void = {}
     var onSubmit: () -> Void = {}
     var onStop: () -> Void = {}
@@ -142,20 +144,22 @@ struct ExpandedComposer: View {
                     .disabled(isSending)
                     .accessibilityLabel(L10n.Composer.addAttachment)
                 Spacer()
-                Button(action: onReasoning) {
-                    HStack(spacing: 2) {
-                        if !modelName.isEmpty {
-                            Text(modelName)
-                                .font(.system(size: 15))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                if showsModelControls {
+                    Button(action: onReasoning) {
+                        HStack(spacing: 2) {
+                            if !modelName.isEmpty {
+                                Text(modelName)
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            ReasoningGauge(progress: reasoningProgress)
+                                .frame(width: 44, height: 44)
                         }
-                        ReasoningGauge(progress: reasoningProgress)
-                            .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
                 if isSending {
                     ProgressView()
                         .frame(width: 44, height: 44)
@@ -166,6 +170,7 @@ struct ExpandedComposer: View {
                         canSend: !attachments.isProcessing,
                         isRunning: isRunning,
                         canResume: canResume,
+                        allowsStopAndResume: allowsStopAndResume,
                         onSubmit: onSubmit,
                         onStop: onStop,
                         onResume: onResume
@@ -234,6 +239,7 @@ private struct ComposerActionButton: View {
     var canSend = true
     var isRunning = false
     var canResume = false
+    var allowsStopAndResume = true
     let onSubmit: () -> Void
     var onStop: () -> Void = {}
     var onResume: () -> Void = {}
@@ -245,15 +251,16 @@ private struct ComposerActionButton: View {
                 .allowsHitTesting(canSend)
                 .opacity(canSend ? 1 : 0.5)
                 .accessibilityLabel(L10n.Composer.send)
-        } else if isRunning {
+        } else if allowsStopAndResume && isRunning {
             AccentCircleButton(systemImage: "stop.fill", action: onStop)
                 .accessibilityLabel(L10n.Composer.stop)
-        } else if canResume {
+        } else if allowsStopAndResume && canResume {
             AccentCircleButton(systemImage: "play.fill", action: onResume)
                 .accessibilityLabel(L10n.Composer.resume)
         } else {
             AccentCircleButton(systemImage: "arrow.up", action: {})
                 .allowsHitTesting(false)
+                .opacity(allowsStopAndResume ? 1 : 0.45)
                 .accessibilityLabel(L10n.Composer.send)
         }
     }

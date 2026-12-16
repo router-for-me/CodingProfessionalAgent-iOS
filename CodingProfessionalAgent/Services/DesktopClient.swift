@@ -64,6 +64,8 @@ final class DesktopClient: Identifiable {
     }
     private(set) var projects: [RemoteProject] = []
     private(set) var sessions: [RemoteSession] = []
+    private(set) var bots: [RemoteBot] = []
+    private(set) var supportsBots = false
     private(set) var activeRuns: [String: ActiveRun] = [:]
     private(set) var models: [RemoteModel] = []
     private(set) var defaults = RemoteDefaults()
@@ -285,6 +287,8 @@ final class DesktopClient: Identifiable {
             // Data of the previous computer must not be shown or acted on.
             projects = []
             sessions = []
+            bots = []
+            supportsBots = false
             activeRuns = [:]
             models = []
             defaults = RemoteDefaults()
@@ -793,12 +797,17 @@ final class DesktopClient: Identifiable {
             }
         case "session:meta-updated":
             if let session = try? payload.decode(RemoteSession.self) {
+                if session.isBotSession {
+                    runOutcomes[session.id] = nil
+                    pendingRunVerifications[session.id] = nil
+                }
                 let previousUnread = self.session(id: session.id)?.unread
                 let currentRunSeq = sessionRunSequences[session.id, default: 0]
                 let isStaleOwnErrorEcho = inFlightUnreadSyncSequences[session.id] != nil
                     && inFlightUnreadSyncSequences[session.id] != currentRunSeq
                 upsertSession(session)
-                if session.unread == .error,
+                if !session.isBotSession,
+                   session.unread == .error,
                    !isStaleOwnErrorEcho,
                    previousUnread != .error,
                    runOutcomes[session.id]?.initialUnread != .error,
@@ -859,6 +868,21 @@ final class DesktopClient: Identifiable {
                     sessionRunSequences[record.sessionId] = nil
                     sessionViewEpochs[record.sessionId] = nil
                 }
+            }
+        case "bot:updated":
+            applyBotUpdatedEvent(payload)
+        case "bot:settings-updated":
+            let botSettings = payload["bot"] ?? payload
+            if let enabled = botSettings["enabled"]?.boolValue {
+                var nextDefaults = defaults
+                nextDefaults.botEnabled = enabled
+                if nextDefaults != defaults {
+                    defaults = nextDefaults
+                }
+            }
+        case "bot:abort-run":
+            if let sessionId = payload["sessionId"]?.stringValue, !sessionId.isEmpty {
+                markSessionAborted(sessionId)
             }
         default:
             break
@@ -923,6 +947,11 @@ final class DesktopClient: Identifiable {
         } else if let pendingUnread = pendingUnreadStates[incoming.id] {
             adjusted.unread = pendingUnread.state
         } else if var intent = readSyncIntents[incoming.id] {
+            if incoming.isBotSession, incoming.isUnread, intent.maxUpdatedAt > 0, incoming.updatedAt > intent.maxUpdatedAt {
+                // Desktop only marks Bot sessions unread for genuinely new visible replies or alerts.
+                readSyncIntents[incoming.id] = nil
+                return adjusted
+            }
             if incoming.isUnread, intent.maxUpdatedAt > 0, incoming.updatedAt > intent.maxUpdatedAt {
                 if inFlightUnreadSyncSequences[incoming.id] != nil,
                    inFlightUnreadSyncSequences[incoming.id] == intent.runSequenceAtRead,
@@ -939,7 +968,8 @@ final class DesktopClient: Identifiable {
                 }
             }
             adjusted.unread = .read
-        } else if incoming.isUnread,
+        } else if !incoming.isBotSession,
+                  incoming.isUnread,
                   let watermark = viewedWatermarks[incoming.id],
                   sessionRunSequences[incoming.id, default: 0] == watermark.runSequence,
                   incoming.updatedAt > (session(id: incoming.id)?.updatedAt ?? 0)
@@ -1028,6 +1058,7 @@ final class DesktopClient: Identifiable {
         if isConfirmedRun,
            !isCompactionOnly,
            !isSubAgentSession(run.sessionId),
+           !isBotSession(run.sessionId),
            outcome?.wasAborted != true,
            !isRunRecentlyAborted(sessionId: run.sessionId, runId: effectiveRunId)
         {
@@ -1085,6 +1116,7 @@ final class DesktopClient: Identifiable {
         guard sessionRunSequences[sessionId, default: 0] == pending.runSequence,
               activeRuns[sessionId] == nil,
               !isSubAgentSession(sessionId),
+              !isBotSession(sessionId),
               session(id: sessionId) != nil,
               !isRunRecentlyAborted(sessionId: sessionId, runId: pending.runId)
         else {
@@ -1137,6 +1169,7 @@ final class DesktopClient: Identifiable {
               sessionRunSequences[sessionId, default: 0] == pending.runSequence,
               activeRuns[sessionId] == nil,
               !isSubAgentSession(sessionId),
+              !isBotSession(sessionId),
               session(id: sessionId) != nil,
               !isRunRecentlyAborted(sessionId: sessionId, runId: pending.runId)
         else {
@@ -1239,7 +1272,7 @@ final class DesktopClient: Identifiable {
     }
 
     private func trackActiveRunStatus(_ run: ActiveRun) {
-        guard !isSubAgentSession(run.sessionId) else {
+        guard !isSubAgentSession(run.sessionId), !isBotSession(run.sessionId) else {
             runOutcomes[run.sessionId] = nil
             return
         }
@@ -1295,6 +1328,10 @@ final class DesktopClient: Identifiable {
             return
         }
         if event["nested"]?.boolValue == true || event["parentToolCallId"]?.stringValue != nil {
+            return
+        }
+        if isBotSession(sessionId) {
+            recordBotStreamUnread(sessionId: sessionId, event: event)
             return
         }
         let streamRunId = payload["runId"]?.stringValue ?? event["runId"]?.stringValue ?? ""
@@ -1415,6 +1452,7 @@ final class DesktopClient: Identifiable {
         for (sessionId, run) in activeRuns {
             guard !run.runId.hasPrefix(Self.optimisticRunPrefix),
                   !isSubAgentSession(sessionId),
+                  !isBotSession(sessionId),
                   pendingRunVerifications[sessionId] == nil
             else {
                 continue
@@ -1448,7 +1486,7 @@ final class DesktopClient: Identifiable {
     }
 
     private func ensureTrackedOutcomes(for runs: [String: ActiveRun], sessionsById: [String: RemoteSession] = [:]) {
-        for (sessionId, run) in runs where !isSubAgentSession(sessionId) {
+        for (sessionId, run) in runs where !isSubAgentSession(sessionId) && !isBotSession(sessionId, sessionsById: sessionsById) {
             guard activeRuns[sessionId]?.runId == run.runId else {
                 continue
             }
@@ -1539,6 +1577,7 @@ final class DesktopClient: Identifiable {
             guard sessionRunSequences[sessionId, default: 0] == snapshot.runSequence,
                   !isRunRecentlyAborted(sessionId: sessionId, runId: snapshot.runId),
                   !isSubAgentSession(sessionId),
+                  !isBotSession(sessionId, sessionsById: rawById),
                   let rawSession = rawById[sessionId] ?? session(id: sessionId)
             else {
                 pendingRunVerifications[sessionId] = nil
@@ -1774,11 +1813,36 @@ final class DesktopClient: Identifiable {
         if let sessionsValue, sessionsValue.arrayValue != nil {
             let decoded = sessionsValue.decodeList(RemoteSession.self)
             syncedRawSessions = decoded
+            for session in decoded where session.isBotSession {
+                runOutcomes[session.id] = nil
+                pendingRunVerifications[session.id] = nil
+            }
             sessions = decoded.map { applyLocalReadState(to: $0) }
             if let syncedRuns {
                 let rawById = Dictionary(uniqueKeysWithValues: decoded.map { ($0.id, $0) })
                 ensureTrackedOutcomes(for: syncedRuns, sessionsById: rawById)
             }
+        }
+        do {
+            let botsValue = try await call("bot:list")
+            guard current == generation else { return }
+            if botsValue.arrayValue != nil {
+                supportsBots = true
+                let decodedBots = RemoteBot.sorted(botsValue.decodeList(RemoteBot.self))
+                bots = decodedBots
+                for bot in decodedBots {
+                    runOutcomes[bot.sessionId] = nil
+                    pendingRunVerifications[bot.sessionId] = nil
+                }
+            }
+        } catch DesktopClientError.remote {
+            // Desktop explicitly rejected bot:list (legacy build or Bot plugin removed):
+            // clear stale Bot capabilities and cached Bot entries.
+            guard current == generation else { return }
+            supportsBots = false
+            bots = []
+        } catch {
+            guard current == generation else { return }
         }
         let modelsValue = try? await call("kvstore:get", ["cachedModels"])
         guard current == generation else { return }
@@ -1840,8 +1904,151 @@ final class DesktopClient: Identifiable {
     func lastUsedSession(projectId: String?) -> RemoteSession? {
         let target = projectId ?? ""
         return sessions
-            .filter { $0.parentSessionId == nil && ($0.projectId ?? "") == target && !($0.modelId ?? "").isEmpty }
+            .filter { $0.parentSessionId == nil && !$0.isBotSession && ($0.projectId ?? "") == target && !($0.modelId ?? "").isEmpty }
             .max { $0.updatedAt < $1.updatedAt }
+    }
+
+    // MARK: - Bots
+
+    var isBotSectionVisible: Bool {
+        supportsBots && defaults.botEnabled
+    }
+
+    func bot(id: String) -> RemoteBot? {
+        bots.first { $0.id == id }
+    }
+
+    func bot(forSessionId sessionId: String) -> RemoteBot? {
+        if let direct = bots.first(where: { $0.sessionId == sessionId }) {
+            return direct
+        }
+        if let botId = session(id: sessionId)?.botId, !botId.isEmpty {
+            return bots.first { $0.id == botId }
+        }
+        return nil
+    }
+
+    func isBotSession(_ sessionId: String, sessionsById: [String: RemoteSession] = [:]) -> Bool {
+        if let target = sessionsById[sessionId] ?? session(id: sessionId), target.isBotSession {
+            return true
+        }
+        return bots.contains { $0.sessionId == sessionId }
+    }
+
+    func createBot(_ input: CreateBotRequest) async throws -> RemoteBot {
+        let value = try await call("bot:create", [input.json])
+        let created = try value.decode(RemoteBot.self)
+        supportsBots = true
+        upsertBot(created)
+        return created
+    }
+
+    func updateBot(id botId: String, _ patch: UpdateBotRequest) async throws -> RemoteBot {
+        let value = try await call("bot:update", [.string(botId), patch.json])
+        let updated = try value.decode(RemoteBot.self)
+        upsertBot(updated)
+        return updated
+    }
+
+    func pauseBot(id botId: String) async throws -> RemoteBot {
+        let value = try await call("bot:pause", [.string(botId)])
+        let updated = try value.decode(RemoteBot.self)
+        upsertBot(updated)
+        return updated
+    }
+
+    func resumeBot(id botId: String) async throws -> RemoteBot {
+        let value = try await call("bot:resume", [.string(botId)])
+        let updated = try value.decode(RemoteBot.self)
+        upsertBot(updated)
+        return updated
+    }
+
+    func deleteBot(id botId: String) async throws {
+        _ = try await call("bot:delete", [.string(botId)])
+        bots.removeAll { $0.id == botId }
+    }
+
+    private func upsertBot(_ bot: RemoteBot) {
+        if let index = bots.firstIndex(where: { $0.id == bot.id }) {
+            bots[index] = bot
+        } else {
+            bots.append(bot)
+        }
+        bots = RemoteBot.sorted(bots)
+        runOutcomes[bot.sessionId] = nil
+        pendingRunVerifications[bot.sessionId] = nil
+    }
+
+    private func applyBotUpdatedEvent(_ payload: JSONValue) {
+        if payload.arrayValue != nil {
+            supportsBots = true
+            let decoded = RemoteBot.sorted(payload.decodeList(RemoteBot.self))
+            bots = decoded
+            for bot in decoded {
+                runOutcomes[bot.sessionId] = nil
+                pendingRunVerifications[bot.sessionId] = nil
+            }
+            return
+        }
+        if payload["action"]?.stringValue == "deleted", let botId = payload["botId"]?.stringValue {
+            bots.removeAll { $0.id == botId }
+            return
+        }
+        if let botPayload = payload["bot"], let bot = try? botPayload.decode(RemoteBot.self) {
+            supportsBots = true
+            upsertBot(bot)
+        }
+    }
+
+    // Mirrors desktop `useAgentStream.ts`: only marks unviewed Bot sessions unread when the stream
+    // produces user-visible content (visible assistant text/error or delivered `bot_notify_user`).
+    private func recordBotStreamUnread(sessionId: String, event: JSONValue) {
+        guard viewedSessionIds[sessionId] == nil else { return }
+        guard let index = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+        switch event["type"]?.stringValue {
+        case "assistant-end":
+            guard let entry = try? event["entry"]?.decode(ConversationEntry.self),
+                  BotProjection.hasVisibleBotAssistantTextOrError(entry)
+            else {
+                return
+            }
+            let isVisibleError = entry.status == "error"
+                || !(entry.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if isVisibleError {
+                viewedWatermarks[sessionId] = nil
+                sessions[index].unread = .error
+            } else if sessions[index].unread != .error {
+                viewedWatermarks[sessionId] = nil
+                sessions[index].unread = .unread
+            }
+        case "tool-end":
+            let failed = event["isError"]?.boolValue == true
+                || event["result"]?["isError"]?.boolValue == true
+                || event["entry"]?["isError"]?.boolValue == true
+            guard !failed else { return }
+            let toolName = event["toolName"]?.stringValue ?? ""
+            let details = event["result"]?["displayMetadata"]
+                ?? event["entry"]?["displayMetadata"]
+                ?? event["result"]?["details"]
+            let displayText = BotProjection.extractVisibleBotToolDisplayText(
+                toolName: toolName,
+                arguments: nil,
+                details: details
+            )
+            if !displayText.isEmpty, sessions[index].unread != .error {
+                viewedWatermarks[sessionId] = nil
+                sessions[index].unread = .unread
+            }
+        case "error":
+            let preflightCode = event["preflightCode"]?.stringValue
+            if Self.isBotEnhancementFailure(preflightCode) {
+                viewedWatermarks[sessionId] = nil
+                sessions[index].unread = .error
+            }
+        default:
+            break
+        }
     }
 
     // Model preselected for a new conversation in a project: the one of the project's last used
@@ -2076,7 +2283,7 @@ final class DesktopClient: Identifiable {
             let runId = Self.optimisticRunPrefix + pendingId
             optimisticRunId = runId
             activeRuns[sessionId] = ActiveRun(sessionId: sessionId, runId: runId, status: "running")
-            if !isSubAgentSession(sessionId), runOutcomes[sessionId] == nil {
+            if !isSubAgentSession(sessionId), !isBotSession(sessionId), runOutcomes[sessionId] == nil {
                 runOutcomes[sessionId] = TrackedRunOutcome(
                     runId: runId,
                     baselineUpdatedAt: session(id: sessionId)?.updatedAt ?? 0,
@@ -2140,6 +2347,59 @@ final class DesktopClient: Identifiable {
     // Archiving keeps the list position, like the desktop's `archiveSession`.
     func archiveSession(id sessionId: String) async throws {
         try await setSessionMeta(sessionId, ["archivedAt": .number(Date().milliseconds)], keepsUpdatedAt: true)
+    }
+
+    struct ArchiveCompletedResult: Equatable, Sendable {
+        let attemptedCount: Int
+        let succeededIds: [String]
+    }
+
+    nonisolated static func isBotEnhancementFailure(_ preflightCode: String?) -> Bool {
+        preflightCode == "system_prompt_enhancement_failed"
+            || preflightCode == "system_prompt_enhancement_no_model"
+    }
+
+    // All active non-Bot conversations belonging to a project group or the uncategorized group,
+    // including pinned ones (mirrors desktop `SidebarSessionList.tsx` `groupSessions`).
+    func activeGroupSessions(projectId: String?) -> [RemoteSession] {
+        if let projectId {
+            return sessions.filter { $0.isVisibleInList && $0.projectId == projectId }
+        }
+        // Strictly match sessions with no projectId so project-scoped sessions are never
+        // swept into uncategorized archiving if project sync lags or fails.
+        return sessions.filter { $0.isVisibleInList && $0.projectId == nil }
+    }
+
+    // Archives every non-running active conversation in the target project (or uncategorized group),
+    // including pinned ones, skipping running sessions and tolerating partial failures.
+    func archiveAllCompletedSessions(projectId: String?) async -> ArchiveCompletedResult {
+        let targets = activeGroupSessions(projectId: projectId).filter { !isRunning($0.id) }
+        guard !targets.isEmpty else {
+            return ArchiveCompletedResult(attemptedCount: 0, succeededIds: [])
+        }
+        let archivedAt = Date().milliseconds
+        var succeededIds: [String] = []
+        let tasks = targets.map { session in
+            let sessionId = session.id
+            return Task { @MainActor () -> String? in
+                do {
+                    try await self.setSessionMeta(
+                        sessionId,
+                        ["archivedAt": .number(archivedAt)],
+                        keepsUpdatedAt: true
+                    )
+                    return sessionId
+                } catch {
+                    return nil
+                }
+            }
+        }
+        for task in tasks {
+            if let id = await task.value {
+                succeededIds.append(id)
+            }
+        }
+        return ArchiveCompletedResult(attemptedCount: targets.count, succeededIds: succeededIds)
     }
 
     // MARK: - Sidebar actions (desktop project and conversation menus)
@@ -2328,7 +2588,8 @@ final class DesktopClient: Identifiable {
         pendingReadIds.insert(sessionId)
         let current = generation
         Task {
-            if let serverUnread = intentAtStart.pendingServerUnread,
+            if !isBotSession(sessionId),
+               let serverUnread = intentAtStart.pendingServerUnread,
                viewedSessionIds[sessionId] == nil
             {
                 let detail = try? await call("session:get", [.string(sessionId)])
@@ -2400,6 +2661,7 @@ final class DesktopClient: Identifiable {
     private func recheckFlushedAmbiguousRead(sessionId: String, generation current: Int) async {
         guard current == generation,
               state == .connected,
+              !isBotSession(sessionId),
               let watch = flushedAmbiguousReads[sessionId],
               viewedSessionIds[sessionId] == nil,
               sessionViewEpochs[sessionId, default: 0] == watch.viewEpoch,

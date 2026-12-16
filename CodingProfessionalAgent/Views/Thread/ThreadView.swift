@@ -25,6 +25,9 @@ struct ThreadView: View {
 
     @MainActor
     static func resolvedTitle(model: ThreadModel, router: Router) -> String {
+        if let bot = model.bot, !bot.name.isEmpty {
+            return bot.name
+        }
         if let session = model.session {
             return session.title.isEmpty ? L10n.Home.newChat : session.title
         }
@@ -71,6 +74,9 @@ private struct ThreadContent: View {
     @State private var panelTab: SessionPanelTab?
     @State private var showsRename = false
     @State private var renameText = ""
+    @State private var showsEditBot = false
+    @State private var showsDeleteBotConfirm = false
+    @State private var isTogglingBotStatus = false
     // Selection edited in the model sheet; applied to the conversation when the sheet closes.
     @State private var showsModelSheet = false
     @State private var sheetModelId = ""
@@ -107,7 +113,10 @@ private struct ThreadContent: View {
 
     // Width left for the leading title after the back button and trailing actions.
     private var titleWidth: CGFloat {
-        NavigationLayout.titleWidth(containerWidth: navigationWidth, reservedWidth: 240)
+        NavigationLayout.titleWidth(
+            containerWidth: navigationWidth,
+            reservedWidth: model.isBotSession ? 180 : 240
+        )
     }
 
     private var title: String {
@@ -119,6 +128,21 @@ private struct ThreadContent: View {
     }
 
     private var subtitle: String {
+        if model.isBotSession {
+            var parts = [client.connection.displayName]
+            let modelLabel = currentModel?.label ?? currentModelId
+            if !modelLabel.isEmpty {
+                let reasoning = model.bot?.reasoningEffort ?? model.session?.reasoningEffort
+                if let reasoning, !reasoning.isEmpty {
+                    let localizedReasoning = reasoningChoices.first { $0.id == reasoning }?.title
+                        ?? ReasoningChoice.title(for: reasoning, fallback: nil)
+                    parts.append("\(modelLabel) · \(localizedReasoning)")
+                } else {
+                    parts.append(modelLabel)
+                }
+            }
+            return parts.joined(separator: " • ")
+        }
         var parts = [client.connection.displayName]
         if let project = client.project(id: model.session?.projectId) {
             parts.append(project.name)
@@ -134,8 +158,11 @@ private struct ThreadContent: View {
         client.skills(forProjectPath: projectPath)
     }
 
-    // Runtime settings of the next turn: the conversation's own values, else the desktop defaults.
+    // Runtime settings of the next turn: the Bot's or conversation's own values, else the desktop defaults.
     private var currentModelId: String {
+        if let botModelId = model.bot?.modelId, !botModelId.isEmpty {
+            return botModelId
+        }
         if let modelId = model.session?.modelId, !modelId.isEmpty {
             return modelId
         }
@@ -188,11 +215,12 @@ private struct ThreadContent: View {
         !model.isRunning
     }
 
-    // Like the desktop composer, runtime settings are locked while a run is active.
+    // Like the desktop composer, runtime settings are locked while a run is active, and Bot
+    // sessions hide model/speed commands (model settings belong on the Bot form instead).
     private var commands: [SlashCommand] {
         guard client.isConnected, !model.isRunning else { return [] }
         var commands: [SlashCommand] = []
-        if currentModel?.supportsFast == true {
+        if !model.isBotSession, currentModel?.supportsFast == true {
             commands.append(.fast(isOn: currentSpeed == .fast) {
                 toggleFast()
             })
@@ -203,9 +231,11 @@ private struct ThreadContent: View {
                 compact()
             })
         }
-        commands.append(.model(current: currentModel?.label) {
-            openModelSheet()
-        })
+        if !model.isBotSession {
+            commands.append(.model(current: currentModel?.label) {
+                openModelSheet()
+            })
+        }
         return commands
     }
 
@@ -288,6 +318,8 @@ private struct ThreadContent: View {
                 showsAsk = false
                 panelTab = nil
                 showsRename = false
+                showsEditBot = false
+                showsDeleteBotConfirm = false
                 errorMessage = nil
                 model.handleExternalNavigation()
             }
@@ -319,6 +351,19 @@ private struct ThreadContent: View {
             .sheet(item: $panelTab) { tab in
                 SessionPanelSheet(client: client, session: model.session, initialTab: tab)
             }
+            .sheet(isPresented: $showsEditBot) {
+                if let bot = model.bot {
+                    BotFormSheet(mode: .edit(client: client, bot: bot))
+                }
+            }
+            .alert(L10n.Bot.deleteTitle, isPresented: $showsDeleteBotConfirm) {
+                Button(L10n.Common.cancel, role: .cancel) {}
+                Button(L10n.Bot.deleteConfirm, role: .destructive) {
+                    deleteBot()
+                }
+            } message: {
+                Text(L10n.Bot.deleteDescription(model.bot?.name ?? title))
+            }
             .alert(L10n.Thread.renameTitle, isPresented: $showsRename) {
                 TextField(L10n.Common.title, text: $renameText)
                 Button(L10n.Common.cancel, role: .cancel) {}
@@ -337,6 +382,11 @@ private struct ThreadContent: View {
         ScrollViewReader { proxy in
             messageList(proxy)
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let bot = model.bot, bot.isPaused {
+                botPausedBanner(bot)
+            }
+        }
         .overlay {
             placeholderOverlay
         }
@@ -354,8 +404,8 @@ private struct ThreadContent: View {
                         .frame(maxWidth: .infinity, alignment: .trailing)
                         .padding(.horizontal, 12)
                 }
-                // The inline editor takes the input while a prompt is edited.
-                if editingEntryId == nil {
+                // The inline editor takes the input while a prompt is edited; deleted threads block input.
+                if editingEntryId == nil && !model.isDeleted {
                     ExpandedComposer(
                         draft: $draft,
                         attachments: $attachments,
@@ -375,6 +425,8 @@ private struct ThreadContent: View {
                         },
                         modelName: modelTitle,
                         reasoningProgress: reasoningProgress,
+                        showsModelControls: !model.isBotSession,
+                        allowsStopAndResume: !model.isBotSession,
                         onReasoning: showReasoningSlider,
                         onSubmit: send,
                         onStop: stop,
@@ -432,6 +484,16 @@ private struct ThreadContent: View {
             model.activate()
             client.beginViewing(sessionId: model.sessionId)
         }
+        .onChange(of: model.isDeleted) { _, deleted in
+            guard deleted else { return }
+            showsEditBot = false
+            showsDeleteBotConfirm = false
+            showsRename = false
+            showsAsk = false
+            showsModelSheet = false
+            showsReasoningSlider = false
+            editingEntryId = nil
+        }
         .onDisappear {
             model.deactivate()
             client.endViewing(sessionId: model.sessionId)
@@ -444,12 +506,24 @@ private struct ThreadContent: View {
 
     // Conversation turns; a prompt being edited is shown as an inline editor.
     private func messageList(_ scrollProxy: ScrollViewProxy) -> some View {
-        ScrollView {
+        let isBot = model.isBotSession
+        let isSilentInternal = isBot && BotProjection.isSilentInternalTurn(
+            entries: model.entries,
+            isRunActive: model.isRunning
+        )
+        let effectiveRunActive = model.isRunning && !isSilentInternal
+        let turns = isBot
+            ? BotProjection.groupTurns(model.entries, isRunActive: effectiveRunActive)
+            : ChatTurn.group(model.entries, isRunActive: model.isRunning)
+        let visibleUserCount = turns.count {
+            if case .user = $0 { return true }
+            return false
+        }
+        return ScrollView {
             // Not lazy: jumping to the bottom past rows a lazy stack has not measured lands on estimated
             // positions, which can leave the screen blank or keep the layout busy.
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: isBot ? 16 : 24) {
                 let context = turnContext
-                let turns = ChatTurn.group(model.entries, isRunActive: model.isRunning)
                 let hasLiveTurn = turns.contains {
                     if case .assistant(let assistantTurn) = $0 {
                         return assistantTurn.isLive
@@ -483,21 +557,26 @@ private struct ThreadContent: View {
                                 entry: entry,
                                 knownSkills: skills,
                                 skillTrigger: client.defaults.skillTrigger,
+                                showsPendingStatus: !isBot,
                                 onEdit: canEdit && entry.pendingStatus == nil && !isSubmittingEdit ? { startEdit(entry) } : nil
                             )
                         }
                     case .compaction:
                         CompactionDivider()
                     case .assistant(let assistantTurn):
-                        AssistantTurnView(turn: assistantTurn, context: context, wrapLines: wrapDiffLines)
+                        if isBot {
+                            BotAssistantTurnView(turn: assistantTurn, wrapLines: wrapDiffLines)
+                        } else {
+                            AssistantTurnView(turn: assistantTurn, context: context, wrapLines: wrapDiffLines)
+                        }
                     }
                 }
 
-                if model.isBuildingSystemPrompt && !hasLiveTurn {
+                if model.isBuildingSystemPrompt && !isSilentInternal && !hasLiveTurn {
                     SystemPromptBuildStatusView()
                 }
 
-                if let error = model.lastRunError, !model.isRunning {
+                if !isSilentInternal, let error = model.lastRunError, !model.isRunning {
                     Label(error, systemImage: "exclamationmark.triangle")
                         .font(.system(size: 15))
                         .foregroundStyle(.red)
@@ -508,17 +587,17 @@ private struct ThreadContent: View {
             .padding(.top, 13)
             .padding(.bottom, 12)
         }
-        // A finished conversation opens at its first prompt; a running one follows its output.
+        // Bot chats open at the latest message; regular finished chats open at the first prompt.
         .followsLatestContent(
-            userMessageCount: model.entries.count { $0.kind == .user },
+            userMessageCount: isBot ? visibleUserCount : model.entries.count { $0.kind == .user },
             isPaused: editingEntryId != nil,
             followRequests: followRequests,
             showsJumpButton: true,
-            startsFollowing: model.isRunning
+            startsFollowing: isBot || model.isRunning
         )
         // Recreated when the first entries arrive (also after an offline or failed first load), so the opening
         // position uses the run state at that point and the loaded prompts are not taken as a new message.
-        .id(model.entries.isEmpty)
+        .id(isBot ? turns.isEmpty : model.entries.isEmpty)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
             revealEditor(scrollProxy)
         }
@@ -549,37 +628,67 @@ private struct ThreadContent: View {
         .sharedBackgroundVisibility(.hidden)
 
         ToolbarItemGroup(placement: .topBarTrailing) {
-            Button {
-                router.push(.newThread(NewThreadContext(connectionId: client.id, projectId: model.session?.projectId)))
-            } label: {
-                Image(systemName: "square.and.pencil")
-            }
-            Menu {
-                let pinned = model.session?.pinned ?? false
-                Button(pinned ? L10n.Home.unpin : L10n.Thread.pin, systemImage: pinned ? "pin.slash" : "pin") {
-                    togglePinned()
-                }
-                Button(L10n.Thread.rename, systemImage: "pencil") {
-                    renameText = model.session?.title ?? ""
-                    showsRename = true
-                }
-                Button(L10n.Thread.copyThreadId, systemImage: "doc.on.doc") {
-                    UIPasteboard.general.string = model.sessionId
-                    notice = L10n.Common.copiedToClipboard
-                }
-                Button(L10n.Thread.archive, systemImage: "archivebox", role: .destructive) {
-                    archive()
-                }
-                Section {
-                    Button(L10n.Panels.changes, systemImage: "arrow.triangle.branch") {
-                        panelTab = .changes
-                    }
-                    Button(L10n.Panels.files, systemImage: "folder") {
-                        panelTab = .files
+            if !model.isDeleted {
+                if !model.isBotSession {
+                    Button {
+                        router.push(.newThread(NewThreadContext(connectionId: client.id, projectId: model.session?.projectId)))
+                    } label: {
+                        Image(systemName: "square.and.pencil")
                     }
                 }
-            } label: {
-                Image(systemName: "ellipsis")
+                Menu {
+                if model.isBotSession {
+                    if let bot = model.bot {
+                        Button(
+                            bot.isPaused ? L10n.Bot.resume : L10n.Bot.pause,
+                            systemImage: bot.isPaused ? "play.circle" : "pause.circle"
+                        ) {
+                            toggleBotPaused(bot)
+                        }
+                        .disabled(isTogglingBotStatus)
+                        Button(L10n.Bot.edit, systemImage: "pencil") {
+                            showsEditBot = true
+                        }
+                    }
+                    Button(L10n.Thread.copyThreadId, systemImage: "doc.on.doc") {
+                        UIPasteboard.general.string = model.sessionId
+                        notice = L10n.Common.copiedToClipboard
+                    }
+                    if model.bot != nil {
+                        Section {
+                            Button(L10n.Bot.delete, systemImage: "trash", role: .destructive) {
+                                showsDeleteBotConfirm = true
+                            }
+                        }
+                    }
+                } else {
+                    let pinned = model.session?.pinned ?? false
+                    Button(pinned ? L10n.Home.unpin : L10n.Thread.pin, systemImage: pinned ? "pin.slash" : "pin") {
+                        togglePinned()
+                    }
+                    Button(L10n.Thread.rename, systemImage: "pencil") {
+                        renameText = model.session?.title ?? ""
+                        showsRename = true
+                    }
+                    Button(L10n.Thread.copyThreadId, systemImage: "doc.on.doc") {
+                        UIPasteboard.general.string = model.sessionId
+                        notice = L10n.Common.copiedToClipboard
+                    }
+                    Button(L10n.Thread.archive, systemImage: "archivebox", role: .destructive) {
+                        archive()
+                    }
+                    Section {
+                        Button(L10n.Panels.changes, systemImage: "arrow.triangle.branch") {
+                            panelTab = .changes
+                        }
+                        Button(L10n.Panels.files, systemImage: "folder") {
+                            panelTab = .files
+                        }
+                    }
+                }
+                } label: {
+                    Image(systemName: "ellipsis")
+                }
             }
         }
     }
@@ -620,6 +729,42 @@ private struct ThreadContent: View {
 
     private var visibleEntries: [ConversationEntry] {
         model.entries.filter { $0.kind == .user || $0.kind == .assistant || $0.kind == .compaction }
+    }
+
+    private func botPausedBanner(_ bot: RemoteBot) -> some View {
+        let isFailure = bot.isPausedByFailure
+        let message: String = {
+            if isFailure, let error = bot.lastError, !error.isBlank {
+                return L10n.Bot.statusPausedErrorDetail(error)
+            }
+            return isFailure ? L10n.Bot.statusPausedFailure : L10n.Bot.statusPaused
+        }()
+        return HStack(spacing: 10) {
+            Image(systemName: isFailure ? "exclamationmark.triangle.fill" : "pause.circle.fill")
+                .font(.system(size: 16))
+                .foregroundStyle(isFailure ? .orange : .secondary)
+            Text(message)
+                .font(.system(size: 13))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            Spacer(minLength: 8)
+            Button(L10n.Bot.resume) {
+                toggleBotPaused(bot)
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .tint(Theme.accent)
+            .disabled(isTogglingBotStatus || !client.isConnected)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.bar)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color(.separator))
+                .frame(height: 0.5)
+        }
     }
 
     private func send() {
@@ -895,6 +1040,41 @@ private struct ThreadContent: View {
             do {
                 try await client.archiveSession(id: model.sessionId)
                 if !router.path.isEmpty {
+                    router.path.removeLast()
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func toggleBotPaused(_ bot: RemoteBot) {
+        guard !isTogglingBotStatus else { return }
+        isTogglingBotStatus = true
+        Task {
+            defer { isTogglingBotStatus = false }
+            do {
+                if bot.isPaused {
+                    _ = try await client.resumeBot(id: bot.id)
+                } else {
+                    _ = try await client.pauseBot(id: bot.id)
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func deleteBot() {
+        guard let bot = model.bot else { return }
+        let targetRoute = Route.thread(connectionId: client.id, sessionId: model.sessionId)
+        let navRevision = router.externalNavigationRevision
+        Task {
+            do {
+                try await client.deleteBot(id: bot.id)
+                if router.externalNavigationRevision == navRevision,
+                   router.path.last == targetRoute
+                {
                     router.path.removeLast()
                 }
             } catch {

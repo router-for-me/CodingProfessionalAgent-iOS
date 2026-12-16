@@ -84,6 +84,13 @@ final class LocalizationTests: XCTestCase {
         XCTAssertEqual(L10n.Settings.followUpDesktop, "Use Desktop Setting")
         XCTAssertEqual(L10n.Entry.steering, "Steering")
         XCTAssertEqual(LiveActivityMode.perComputer.title, "One card per computer")
+        XCTAssertEqual(L10n.Project.archiveAllCompleted, "Archive All Completed Chats")
+        XCTAssertEqual(L10n.Project.archiveAllCompletedSuccess(3), "Archived 3 chat(s)")
+        XCTAssertEqual(L10n.Bot.sidebarTitle, "Bot")
+        XCTAssertEqual(L10n.Bot.createTitle, "New Bot")
+        XCTAssertEqual(L10n.Bot.pause, "Pause")
+        XCTAssertEqual(L10n.Bot.resume, "Resume")
+        XCTAssertEqual(L10n.Turn.backgroundProcessing, "Processing in background")
 
         L10n.configure(language: .simplifiedChinese)
         XCTAssertEqual(L10n.Settings.title, "设置")
@@ -100,6 +107,13 @@ final class LocalizationTests: XCTestCase {
         XCTAssertEqual(L10n.Settings.followUpDesktop, "跟随桌面端设置")
         XCTAssertEqual(L10n.Entry.steering, "待调整方向")
         XCTAssertEqual(LiveActivityMode.perComputer.title, "每台远程电脑一张卡片")
+        XCTAssertEqual(L10n.Project.archiveAllCompleted, "归档所有已完成会话")
+        XCTAssertEqual(L10n.Project.archiveAllCompletedSuccess(3), "已归档 3 个会话")
+        XCTAssertEqual(L10n.Bot.sidebarTitle, "Bot")
+        XCTAssertEqual(L10n.Bot.createTitle, "新建 Bot")
+        XCTAssertEqual(L10n.Bot.pause, "暂停")
+        XCTAssertEqual(L10n.Bot.resume, "恢复")
+        XCTAssertEqual(L10n.Turn.backgroundProcessing, "后台处理中")
     }
 
     func testSettingsViewHotSwitchesLanguageAtRuntimeWithoutDismissing() throws {

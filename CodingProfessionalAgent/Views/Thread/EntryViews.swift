@@ -28,17 +28,19 @@ struct UserBubble: View {
     let entry: ConversationEntry
     let knownSkills: [RemoteSkill]
     var skillTrigger = SkillTrigger.dollar
+    var showsPendingStatus = true
     var onEdit: (() -> Void)?
 
     var body: some View {
         let _ = locale
         let images = entry.sentImages
+        let showPending = showsPendingStatus && entry.pendingStatus != nil
         HStack {
             Spacer(minLength: 60)
             VStack(alignment: .trailing, spacing: 4) {
                 if !images.isEmpty {
                     SentImageGallery(images: images)
-                        .opacity(entry.pendingStatus == nil ? 1 : 0.8)
+                        .opacity(showPending ? 0.8 : 1)
                         .contextMenu {
                             menuItems
                         }
@@ -57,7 +59,7 @@ struct UserBubble: View {
                         }
                 }
 
-                if let pending = entry.pendingStatus {
+                if showPending, let pending = entry.pendingStatus {
                     Text((FollowUpStatus(rawValue: pending) ?? .pending).title)
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)

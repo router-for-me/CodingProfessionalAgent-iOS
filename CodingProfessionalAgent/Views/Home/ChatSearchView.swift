@@ -22,15 +22,26 @@ struct ChatSearchView: View {
         clients.count > 1
     }
 
-    // Recent chats update with the desktops' lists while the query is empty.
+    private var searchTaskKey: String {
+        let visibility = clients
+            .map { "\($0.id.uuidString):\($0.isBotSectionVisible ? 1 : 0)" }
+            .joined(separator: ",")
+        return "\(trimmedQuery)|\(visibility)"
+    }
+
+    // Recent chats update with the desktops' lists while the query is empty; cached query matches
+    // are also re-filtered live so disabling Bot on any desktop immediately hides Bot hits.
     private var hits: [ChatSearchHit] {
         guard !trimmedQuery.isEmpty else {
             let recent = clients.flatMap { client in
-                ChatSearch.recent(client.sessions).map { ChatSearchHit(client: client, result: $0) }
+                ChatSearch.recent(client.sessions, includeBots: client.isBotSectionVisible)
+                    .map { ChatSearchHit(client: client, result: $0) }
             }
             return Array(recent.sorted { $0.result.updatedAt > $1.result.updatedAt }.prefix(ChatSearch.limit))
         }
-        return matches
+        return matches.filter { hit in
+            hit.client.isBotSectionVisible || !hit.client.isBotSession(hit.result.sessionId)
+        }
     }
 
     var body: some View {
@@ -89,7 +100,7 @@ struct ChatSearchView: View {
                     }
                 }
             }
-            .task(id: trimmedQuery) {
+            .task(id: searchTaskKey) {
                 await search(trimmedQuery)
             }
             .onAppear {
@@ -100,8 +111,10 @@ struct ChatSearchView: View {
     }
 
     private func row(_ hit: ChatSearchHit) -> some View {
+        let isBot = hit.client.isBotSession(hit.result.sessionId)
+        let secondaryLabel = isBot ? L10n.Bot.sidebarTitle : hit.client.project(id: hit.result.projectId)?.name
         // With several desktops the device comes first so a long project name cannot truncate it away.
-        let detail = [showsDevice ? hit.client.connection.displayName : nil, hit.client.project(id: hit.result.projectId)?.name]
+        let detail = [showsDevice ? hit.client.connection.displayName : nil, secondaryLabel]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
@@ -192,11 +205,15 @@ struct ChatSearchView: View {
     // Older desktops without the search request fall back to matching the listed titles.
     @MainActor
     private static func search(_ text: String, on client: DesktopClient) async -> [ChatSearchHit] {
+        let includeBots = client.isBotSectionVisible
         let results: [SessionSearchResult]
         do {
-            results = try await client.searchSessions(query: text, limit: ChatSearch.limit)
+            let remote = try await client.searchSessions(query: text, limit: ChatSearch.limit)
+            results = includeBots
+                ? remote
+                : remote.filter { !client.isBotSession($0.sessionId) }
         } catch {
-            results = ChatSearch.titleMatches(client.sessions, query: text)
+            results = ChatSearch.titleMatches(client.sessions, query: text, includeBots: includeBots)
         }
         return results.map { ChatSearchHit(client: client, result: $0) }
     }

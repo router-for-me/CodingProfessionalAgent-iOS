@@ -714,6 +714,427 @@ enum ToolActivity {
     }
 }
 
+// MARK: - Bot Conversation Projection
+
+// Visible content segment rendered inside a Bot assistant message bubble.
+enum BotBodySegment: Identifiable, Equatable {
+    case text(index: Int, String)
+    case notify(index: Int, id: String, message: String)
+    case ask(index: Int, id: String, question: String)
+
+    var id: String {
+        switch self {
+        case .text(let index, _):
+            "text-\(index)"
+        case .notify(_, let callId, _):
+            "notify-\(callId)"
+        case .ask(_, let callId, _):
+            "ask-\(callId)"
+        }
+    }
+}
+
+// Mirrors desktop `projection.ts`, `toolActivity.ts`, and `ChatView.tsx` for Bot sessions.
+enum BotProjection {
+    static let internalVisibleToolNames: Set<String> = [
+        "bot_notify_user",
+        "ask",
+    ]
+
+    private static let legacyBotWakeupOpenings: [String] = [
+        "[CPA Bot Initial Wakeup] You have been started or resumed.",
+        "[CPA Bot Self-Trigger Wakeup] Your scheduled self-trigger timer has fired.",
+        "[CPA Bot 3-Minute Fallback Reminder] Your previous run finished without scheduling a valid future self-trigger timer.",
+    ]
+
+    private static let systemNoticeUserPrefix = "[System notice] "
+    private static let legacySystemContextPrefix = "[Legacy system context]\n"
+
+    // True when an assistant entry produces directly rendered visible text or visible error text.
+    static func hasVisibleBotAssistantTextOrError(_ entry: ConversationEntry) -> Bool {
+        guard entry.kind == .assistant else { return false }
+        if entry.visibility == "internal" {
+            return false
+        }
+        if let error = entry.errorMessage, !error.isBlank {
+            return true
+        }
+        if entry.status == "error" {
+            return true
+        }
+        return entry.content.contains { block in
+            if case .text(let text) = block {
+                return !text.isBlank
+            }
+            return false
+        }
+    }
+
+    // Extracts the user-visible text of `bot_notify_user` or legacy `ask` tool calls.
+    static func extractVisibleBotToolDisplayText(
+        toolName: String,
+        arguments: JSONValue?,
+        details: JSONValue? = nil
+    ) -> String {
+        guard internalVisibleToolNames.contains(toolName) else { return "" }
+        if toolName == "bot_notify_user" {
+            return nonEmptyString(in: details, keys: ["message"])
+                ?? nonEmptyString(in: arguments, keys: ["message"])
+                ?? ""
+        }
+        if toolName == "ask" {
+            let keys = ["question", "prompt", "query", "text"]
+            return nonEmptyString(in: details, keys: keys)
+                ?? nonEmptyString(in: arguments, keys: keys)
+                ?? ""
+        }
+        return ""
+    }
+
+    // Extracts only visible body segments for Bot sessions:
+    // drops thinking blocks and internal tool calls, keeping body text and user-facing notifications.
+    static func extractBodySegments(messages: [ConversationEntry], of turn: AssistantTurn) -> [BotBodySegment] {
+        var segments: [BotBodySegment] = []
+        var pendingParagraphBreak = false
+
+        for message in messages {
+            let results = turn.results(of: message)
+            for block in message.content {
+                switch block {
+                case .text(let rawText):
+                    guard !rawText.isEmpty else { continue }
+                    if rawText.isBlank {
+                        if case .text(let idx, let existing) = segments.last, !pendingParagraphBreak {
+                            segments[segments.count - 1] = .text(index: idx, existing + rawText)
+                        }
+                        continue
+                    }
+                    if case .text(let idx, let existing) = segments.last {
+                        let separator: String
+                        if pendingParagraphBreak {
+                            if existing.hasSuffix("\n\n") {
+                                separator = ""
+                            } else if existing.hasSuffix("\n") {
+                                separator = "\n"
+                            } else {
+                                separator = "\n\n"
+                            }
+                        } else {
+                            separator = ""
+                        }
+                        segments[segments.count - 1] = .text(index: idx, existing + separator + rawText)
+                    } else {
+                        segments.append(.text(index: segments.count, rawText))
+                    }
+                    pendingParagraphBreak = false
+
+                case .toolCall(let id, let name, let arguments):
+                    if internalVisibleToolNames.contains(name) {
+                        let result = results[ToolActivity.normalizedId(id)]
+                        if result?.isError == true {
+                            continue
+                        }
+                        let text = extractVisibleBotToolDisplayText(
+                            toolName: name,
+                            arguments: arguments,
+                            details: result?.displayMetadata
+                        )
+                        if !text.isEmpty {
+                            if name == "bot_notify_user" {
+                                segments.append(.notify(index: segments.count, id: id, message: text))
+                            } else {
+                                segments.append(.ask(index: segments.count, id: id, question: text))
+                            }
+                            pendingParagraphBreak = false
+                            continue
+                        }
+                    }
+                    if case .text = segments.last {
+                        pendingParagraphBreak = true
+                    }
+
+                case .thinking, .image, .unknown:
+                    if case .text = segments.last {
+                        pendingParagraphBreak = true
+                    }
+                }
+            }
+        }
+
+        return segments
+    }
+
+    // Mirrors desktop `ChatView.tsx` `isSilentInternalTurn`: suppresses loading indicators while
+    // a Bot runs an internal background wakeup that has not emitted user-visible content yet.
+    static func isSilentInternalTurn(entries: [ConversationEntry], isRunActive: Bool) -> Bool {
+        guard isRunActive else { return false }
+        var activeEntry: ConversationEntry?
+        for candidate in entries.reversed() {
+            if candidate.kind == .toolResult || candidate.kind == .compaction || candidate.kind == .unknown {
+                continue
+            }
+            if candidate.kind == .user && candidate.pendingStatus != nil {
+                continue
+            }
+            if isInternalPreparationNotice(candidate) {
+                continue
+            }
+            activeEntry = candidate
+            break
+        }
+        guard let activeEntry else { return false }
+        let isInternalEntry: Bool
+        if activeEntry.visibility == "internal" {
+            isInternalEntry = true
+        } else if activeEntry.visibility == nil && activeEntry.kind == .user && isLegacyBotWakeupUserEntry(activeEntry) {
+            isInternalEntry = true
+        } else {
+            isInternalEntry = false
+        }
+        guard isInternalEntry else { return false }
+
+        if activeEntry.kind == .assistant {
+            // Once an internal assistant turn calls `bot_notify_user` with text, it becomes visible.
+            let results = followingToolResults(for: activeEntry.id, in: entries)
+            for block in activeEntry.content {
+                if case .toolCall(let id, let name, let arguments) = block,
+                   internalVisibleToolNames.contains(name)
+                {
+                    let result = results[ToolActivity.normalizedId(id)]
+                    if result?.isError != true,
+                       !extractVisibleBotToolDisplayText(
+                           toolName: name,
+                           arguments: arguments,
+                           details: result?.displayMetadata
+                       ).isEmpty
+                    {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    // Projects and groups entries for a Bot conversation, suppressing internal wakeup prompts,
+    // separating independent background runs into distinct bubbles, and omitting invisible turns.
+    static func groupTurns(_ entries: [ConversationEntry], isRunActive: Bool) -> [ChatTurn] {
+        var turns: [ChatTurn] = []
+        var startedAt: Double?
+        var pausedMs: Double?
+        var buffer: [ConversationEntry] = []
+        var bufferResults: [String: [ConversationEntry]] = [:]
+        var inLegacyInternalBotTurn = false
+        var suppressedTurnBoundaryId: String?
+        var currentBufferBoundaryId: String?
+
+        func flush() {
+            guard let first = buffer.first else { return }
+            if buffer.contains(where: { $0.kind == .assistant }) {
+                let candidate = AssistantTurn(
+                    items: buffer,
+                    toolResults: bufferResults,
+                    startedAt: startedAt ?? first.createdAt,
+                    pausedMs: pausedMs ?? first.pausedMs ?? 0
+                )
+                let segments = extractBodySegments(messages: candidate.messages, of: candidate)
+                let hasError = candidate.status == .error || !(candidate.errorMessage ?? "").isBlank
+                let isStreaming = candidate.messages.contains(where: \.isStreaming)
+                if !segments.isEmpty || hasError || isStreaming {
+                    turns.append(.assistant(candidate))
+                }
+            } else {
+                turns += buffer.filter { $0.kind == .compaction }.map { .compaction($0) }
+            }
+            buffer.removeAll()
+            bufferResults.removeAll()
+            pausedMs = nil
+            currentBufferBoundaryId = nil
+        }
+
+        var index = 0
+        while index < entries.count {
+            let entry = entries[index]
+            switch entry.kind {
+            case .user:
+                if entry.visibility == "visible" {
+                    inLegacyInternalBotTurn = false
+                    suppressedTurnBoundaryId = nil
+                    flush()
+                    if entry.pendingStatus == nil {
+                        startedAt = entry.createdAt
+                        pausedMs = (entry.pausedMs ?? 0) > 0 ? entry.pausedMs : nil
+                    } else {
+                        startedAt = nil
+                        pausedMs = nil
+                    }
+                    turns.append(.user(entry))
+                    index += 1
+                    continue
+                }
+
+                let isSystemNotice = isSystemNoticeUserEntry(entry)
+                let isLegacySystemContext = entry.visibility == nil && isLegacySystemContextUserEntry(entry)
+                let isLegacyBotWakeup = entry.visibility == nil && isLegacyBotWakeupUserEntry(entry)
+                let isInternalUser = entry.visibility == "internal"
+                    || isLegacyBotWakeup
+                    || isLegacySystemContext
+                    || (entry.visibility == nil && isSystemNotice)
+
+                if !isInternalUser {
+                    inLegacyInternalBotTurn = false
+                    suppressedTurnBoundaryId = nil
+                    flush()
+                    if entry.pendingStatus == nil {
+                        startedAt = entry.createdAt
+                        pausedMs = (entry.pausedMs ?? 0) > 0 ? entry.pausedMs : nil
+                    } else {
+                        startedAt = nil
+                        pausedMs = nil
+                    }
+                    turns.append(.user(entry))
+                } else if isLegacyBotWakeup {
+                    inLegacyInternalBotTurn = true
+                    suppressedTurnBoundaryId = entry.id
+                } else if entry.visibility == "internal" && !isSystemNotice && !isLegacySystemContext {
+                    inLegacyInternalBotTurn = false
+                    suppressedTurnBoundaryId = entry.id
+                }
+                index += 1
+
+            case .assistant:
+                var attachedResults: [ConversationEntry] = []
+                var cursor = index + 1
+                while cursor < entries.count, entries[cursor].kind == .toolResult {
+                    attachedResults.append(entries[cursor])
+                    cursor += 1
+                }
+                index = cursor
+
+                let isExplicitVisibleStandalone = entry.visibility == "visible"
+                    && (suppressedTurnBoundaryId != nil || inLegacyInternalBotTurn)
+                let forceInternal = entry.visibility == nil && inLegacyInternalBotTurn
+                let isInternal = forceInternal || entry.visibility == "internal"
+
+                var projectedEntry = entry
+                if isInternal {
+                    let visibleTools = entry.content.filter { block in
+                        if case .toolCall(_, let name, _) = block {
+                            return internalVisibleToolNames.contains(name)
+                        }
+                        return false
+                    }
+                    if visibleTools.isEmpty {
+                        continue
+                    }
+                    projectedEntry.content = visibleTools
+                }
+
+                let boundaryId = isExplicitVisibleStandalone ? entry.id : suppressedTurnBoundaryId
+                if !buffer.isEmpty && boundaryId != currentBufferBoundaryId {
+                    flush()
+                    startedAt = nil
+                }
+                if buffer.isEmpty {
+                    currentBufferBoundaryId = boundaryId
+                    if startedAt == nil {
+                        startedAt = projectedEntry.createdAt
+                    }
+                }
+                buffer.append(projectedEntry)
+                if !attachedResults.isEmpty {
+                    bufferResults[projectedEntry.id] = attachedResults
+                }
+
+            case .compaction:
+                let isInternalCompaction = entry.visibility == "internal"
+                    || (entry.visibility == nil && inLegacyInternalBotTurn)
+                if !isInternalCompaction {
+                    buffer.append(entry)
+                }
+                index += 1
+
+            case .toolResult, .unknown:
+                index += 1
+            }
+        }
+        flush()
+
+        guard isRunActive else { return turns }
+        search: for idx in turns.indices.reversed() {
+            switch turns[idx] {
+            case .assistant(var turn):
+                turn.isLive = true
+                turns[idx] = .assistant(turn)
+                return turns
+            case .user(let entry) where entry.pendingStatus != nil:
+                continue
+            default:
+                break search
+            }
+        }
+        if case .user(let entry) = turns.last, entry.pendingStatus != nil {
+            return turns
+        }
+        turns.append(.assistant(AssistantTurn(items: [], startedAt: Date().milliseconds, pausedMs: 0, isLive: true)))
+        return turns
+    }
+
+    private static func singleTextBlock(of entry: ConversationEntry) -> String? {
+        guard entry.content.count == 1, case .text(let value) = entry.content[0] else {
+            return nil
+        }
+        return value
+    }
+
+    private static func isLegacyBotWakeupUserEntry(_ entry: ConversationEntry) -> Bool {
+        guard let text = singleTextBlock(of: entry) else { return false }
+        let trimmed = text.drop(while: \.isWhitespace)
+        return legacyBotWakeupOpenings.contains { trimmed.hasPrefix($0) }
+    }
+
+    private static func isSystemNoticeUserEntry(_ entry: ConversationEntry) -> Bool {
+        guard let text = singleTextBlock(of: entry) else { return false }
+        return text.drop(while: \.isWhitespace).hasPrefix(systemNoticeUserPrefix)
+    }
+
+    private static func isLegacySystemContextUserEntry(_ entry: ConversationEntry) -> Bool {
+        guard let text = singleTextBlock(of: entry) else { return false }
+        return text.hasPrefix(legacySystemContextPrefix)
+    }
+
+    private static func isInternalPreparationNotice(_ entry: ConversationEntry) -> Bool {
+        entry.kind == .user && entry.visibility == "internal" && isSystemNoticeUserEntry(entry)
+    }
+
+    private static func nonEmptyString(in value: JSONValue?, keys: [String]) -> String? {
+        guard let object = value?.objectValue else { return nil }
+        for key in keys {
+            if let text = object[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty
+            {
+                return text
+            }
+        }
+        return nil
+    }
+
+    private static func followingToolResults(for assistantId: String, in entries: [ConversationEntry]) -> [String: ConversationEntry] {
+        guard let index = entries.lastIndex(where: { $0.id == assistantId }) else { return [:] }
+        var map: [String: ConversationEntry] = [:]
+        var cursor = index + 1
+        while cursor < entries.count, entries[cursor].kind == .toolResult {
+            let result = entries[cursor]
+            let key = ToolActivity.normalizedId(result.toolCallId ?? "")
+            if map[key] == nil {
+                map[key] = result
+            }
+            cursor += 1
+        }
+        return map
+    }
+}
+
 extension String {
     var isBlank: Bool {
         trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

@@ -5,18 +5,21 @@ enum ChatSearch {
     static let limit = 30
 
     // Recent conversations shown before anything is typed.
-    static func recent(_ sessions: [RemoteSession]) -> [SessionSearchResult] {
+    static func recent(_ sessions: [RemoteSession], includeBots: Bool = true) -> [SessionSearchResult] {
         sessions
-            .filter(\.isVisibleInList)
+            .filter { includeBots ? $0.isSearchable : $0.isVisibleInList }
             .sorted { $0.updatedAt > $1.updatedAt }
             .prefix(limit)
             .map { result(for: $0) }
     }
 
     // Title matches only, for desktops whose search request fails.
-    static func titleMatches(_ sessions: [RemoteSession], query: String) -> [SessionSearchResult] {
+    static func titleMatches(_ sessions: [RemoteSession], query: String, includeBots: Bool = true) -> [SessionSearchResult] {
         sessions
-            .filter { $0.isVisibleInList && $0.title.range(of: query, options: .caseInsensitive) != nil }
+            .filter {
+                (includeBots ? $0.isSearchable : $0.isVisibleInList)
+                    && $0.title.range(of: query, options: .caseInsensitive) != nil
+            }
             .sorted { $0.updatedAt > $1.updatedAt }
             .prefix(limit)
             .map { result(for: $0) }
