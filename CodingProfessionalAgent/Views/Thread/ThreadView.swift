@@ -48,6 +48,14 @@ struct ThreadView: View {
         }
         return L10n.ErrorMessage.notConnected
     }
+
+    @MainActor
+    static func resolvedContextUsageText(model: ThreadModel, showContextUsage: Bool) -> String? {
+        guard showContextUsage, !model.isBotSession, let usage = model.contextUsage else {
+            return nil
+        }
+        return L10n.Thread.contextUsage(Int((usage * 100).rounded()))
+    }
 }
 
 private struct ThreadContent: View {
@@ -395,8 +403,11 @@ private struct ThreadContent: View {
                         showsAsk = true
                     }
                 }
-                if showContextUsage, let usage = model.contextUsage {
-                    Text(L10n.Thread.contextUsage(Int((usage * 100).rounded())))
+                if let contextUsageText = ThreadView.resolvedContextUsageText(
+                    model: model,
+                    showContextUsage: showContextUsage
+                ) {
+                    Text(contextUsageText)
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .trailing)

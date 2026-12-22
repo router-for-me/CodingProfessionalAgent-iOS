@@ -796,6 +796,119 @@ final class ArchiveAllCompletedAndBotTests: XCTestCase {
         }
     }
 
+    func testBotSessionNeverShowsContextUsageWhileRegularSessionRespectsPreference() async throws {
+        let server = try MockBotDesktopServer { sessionId, _ in
+            let entries: JSONValue = [
+                ["id": "u-1", "kind": "user", "createdAt": 100, "content": [["type": "text", "text": "Hello"]]],
+                [
+                    "id": "a-1",
+                    "kind": "assistant",
+                    "status": "done",
+                    "createdAt": 101,
+                    "content": [["type": "text", "text": "Done"]],
+                    "usage": ["totalTokens": 25000],
+                ],
+            ]
+            if sessionId == "bot-sess-1" {
+                return ["botId": "bot-1", "entries": entries]
+            }
+            if sessionId == "cold-bot-sess" {
+                return ["botId": "bot-cold", "entries": entries]
+            }
+            return ["entries": entries]
+        }
+        defer { server.stop() }
+
+        server.models = [
+            ["id": "gpt-6.3-astra", "label": "GPT 6.3 Astra", "contextWindow": 100000],
+        ]
+        server.appState = [
+            "settings": [
+                "modelId": "gpt-6.3-astra",
+                "bot": ["enabled": true],
+            ],
+        ]
+        server.bots = [
+            [
+                "id": "bot-1",
+                "name": "Helper",
+                "modelId": "gpt-6.3-astra",
+                "systemPrompt": "Be helpful",
+                "sessionId": "bot-sess-1",
+                "status": "active",
+                "timerSetInCurrentRun": false,
+                "consecutiveFallbackFailures": 0,
+                "workingDirectory": "/tmp/bots/bot-1",
+                "createdAt": 100,
+                "updatedAt": 100,
+            ],
+        ]
+        server.sessions = [
+            ["id": "regular-sess", "title": "Regular", "modelId": "gpt-6.3-astra", "createdAt": 100, "updatedAt": 100],
+            ["id": "bot-sess-1", "botId": "bot-1", "title": "Helper", "modelId": "gpt-6.3-astra", "createdAt": 100, "updatedAt": 100],
+        ]
+
+        let client = DesktopClient(connection: DesktopConnection(
+            name: "Local",
+            host: "127.0.0.1",
+            port: Int(server.port),
+            icon: .laptop
+        ))
+        defer { client.stop() }
+
+        client.start()
+        try await waitUntil("synced") { client.hasSynced && client.supportsBots }
+
+        let regularModel = ThreadModel(client: client, sessionId: "regular-sess")
+        regularModel.activate()
+        defer { regularModel.deactivate() }
+        try await waitUntil("regular entries loaded") { !regularModel.isLoading && !regularModel.entries.isEmpty }
+        XCTAssertFalse(regularModel.isBotSession)
+        XCTAssertEqual(regularModel.contextUsage ?? -1, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(
+            ThreadView.resolvedContextUsageText(model: regularModel, showContextUsage: true),
+            L10n.Thread.contextUsage(25)
+        )
+        XCTAssertNil(ThreadView.resolvedContextUsageText(model: regularModel, showContextUsage: false))
+
+        let botModel = ThreadModel(client: client, sessionId: "bot-sess-1")
+        botModel.activate()
+        defer { botModel.deactivate() }
+        try await waitUntil("bot entries loaded") { !botModel.isLoading && !botModel.entries.isEmpty }
+        XCTAssertTrue(botModel.isBotSession)
+        XCTAssertNil(botModel.contextUsage)
+        XCTAssertNil(ThreadView.resolvedContextUsageText(model: botModel, showContextUsage: true))
+        XCTAssertNil(ThreadView.resolvedContextUsageText(model: botModel, showContextUsage: false))
+
+        // Live assistant updates carrying token usage still must not surface context usage for Bot sessions.
+        server.broadcast(kind: "session:stream-event", data: [
+            "sessionId": "bot-sess-1",
+            "event": [
+                "type": "assistant-end",
+                "entry": [
+                    "id": "a-live",
+                    "kind": "assistant",
+                    "status": "done",
+                    "createdAt": 102,
+                    "content": [["type": "text", "text": "Updated"]],
+                    "usage": ["totalTokens": 50000],
+                ],
+            ],
+        ])
+        try await waitUntil("live bot entry received") { botModel.entries.contains { $0.id == "a-live" } }
+        XCTAssertNil(botModel.contextUsage)
+        XCTAssertNil(ThreadView.resolvedContextUsageText(model: botModel, showContextUsage: true))
+
+        // Cold-opened Bot identified via snapshot botId also suppresses context usage.
+        let coldBotModel = ThreadModel(client: client, sessionId: "cold-bot-sess")
+        coldBotModel.activate()
+        defer { coldBotModel.deactivate() }
+        try await waitUntil("cold bot entries loaded") { !coldBotModel.isLoading && !coldBotModel.entries.isEmpty }
+        XCTAssertTrue(coldBotModel.isBotSession)
+        XCTAssertNil(coldBotModel.contextUsage)
+        XCTAssertNil(ThreadView.resolvedContextUsageText(model: coldBotModel, showContextUsage: true))
+    }
+
     func testChatSearchRespectsIncludeBotsFlag() {
         let json: JSONValue = [
             ["id": "s-regular", "title": "Regular Chat", "updatedAt": 100],

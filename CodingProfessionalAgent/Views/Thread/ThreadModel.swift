@@ -265,7 +265,9 @@ final class ThreadModel {
     }
 
     // Fraction of the model context window used by the latest assistant turn.
+    // Bot conversations never show context usage regardless of user preferences.
     var contextUsage: Double? {
+        guard !isBotSession else { return nil }
         let model = client.model(id: session?.modelId) ?? client.model(id: client.defaults.modelId)
         guard let model else { return nil }
         // The max context set in the desktop model settings wins over the catalog default.

@@ -4070,6 +4070,23 @@
         }
       }
     },
+    "model.reasoning.max" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Max"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最高"
+          }
+        }
+      }
+    },
     "model.reasoning.medium" : {
       "extractionState" : "stale",
       "localizations" : {

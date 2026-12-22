@@ -176,6 +176,7 @@ struct ReasoningChoice: Identifiable, Hashable {
             return fallback
         }
         if labelKey == "composer.reasoning.persistent" { return L10n.Model.reasoningPersistent }
+        if labelKey == "composer.reasoning.max" { return L10n.Model.reasoningMax }
         return switch normalized {
         case "off": L10n.Model.reasoningOff
         case "minimal": L10n.Model.reasoningMinimal
@@ -183,7 +184,7 @@ struct ReasoningChoice: Identifiable, Hashable {
         case "medium": L10n.Model.reasoningMedium
         case "high": L10n.Model.reasoningHigh
         case "xhigh": L10n.Model.reasoningXhigh
-        case "max": "Max"
+        case "max": L10n.Model.reasoningMax
         case "persistent": L10n.Model.reasoningPersistent
         case "ultra": "Ultra"
         default: fallback ?? id

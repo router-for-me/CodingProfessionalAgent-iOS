@@ -647,6 +647,7 @@ enum L10n {
         static var reasoningMedium: String { L10n.string("model.reasoning.medium") }
         static var reasoningHigh: String { L10n.string("model.reasoning.high") }
         static var reasoningXhigh: String { L10n.string("model.reasoning.xhigh") }
+        static var reasoningMax: String { L10n.string("model.reasoning.max") }
         static var reasoningPersistent: String { L10n.string("model.reasoning.persistent") }
         static var speedStandard: String { L10n.string("model.speed.standard") }
         static var speedFast: String { L10n.string("model.speed.fast") }

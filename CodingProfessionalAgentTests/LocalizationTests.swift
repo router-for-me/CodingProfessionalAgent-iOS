@@ -81,6 +81,10 @@ final class LocalizationTests: XCTestCase {
         XCTAssertEqual(L10n.Turn.processing("12s"), "Processed 12s")
         XCTAssertEqual(L10n.Turn.completed("4m"), "Completed 4m")
         XCTAssertEqual(SpeedMode.fast.title, "Fast")
+        XCTAssertEqual(L10n.Model.reasoningMax, "Max")
+        XCTAssertEqual(ReasoningChoice.title(for: "max"), "Max")
+        XCTAssertEqual(ReasoningChoice.title(for: "max", fallback: "MAX"), "Max")
+        XCTAssertEqual(ReasoningChoice.title(for: "max", labelKey: "composer.reasoning.max"), "Max")
         XCTAssertEqual(ReasoningChoice.title(for: "persistent"), "Persistent")
         XCTAssertEqual(L10n.Settings.followUpDesktop, "Use Desktop Setting")
         XCTAssertEqual(L10n.Entry.steering, "Steering")
@@ -105,6 +109,23 @@ final class LocalizationTests: XCTestCase {
         XCTAssertEqual(L10n.Turn.processing("12s"), "已处理 12s")
         XCTAssertEqual(L10n.Turn.completed("4m"), "已完成 4m")
         XCTAssertEqual(SpeedMode.fast.title, "快速")
+        XCTAssertEqual(L10n.Model.reasoningMax, "最高")
+        XCTAssertEqual(ReasoningChoice.title(for: "max"), "最高")
+        XCTAssertEqual(ReasoningChoice.title(for: "MAX"), "最高")
+        XCTAssertEqual(ReasoningChoice.title(for: "max", fallback: "Max"), "最高")
+        XCTAssertEqual(ReasoningChoice.title(for: "max", fallback: "MAX"), "最高")
+        XCTAssertEqual(ReasoningChoice.title(for: "max", labelKey: "composer.reasoning.max"), "最高")
+        let maxModelJSON: JSONValue = [
+            "id": "gpt-test",
+            "label": "GPT Test",
+            "reasoningLevels": [
+                ["id": "high", "labelKey": "composer.reasoning.high"],
+                ["id": "max", "requestValue": "max", "labelKey": "composer.reasoning.max"],
+            ],
+        ]
+        let maxModel = try maxModelJSON.decode(RemoteModel.self)
+        XCTAssertEqual(maxModel.reasoningLevels.map(\.title), ["高", "最高"])
+        XCTAssertEqual(ReasoningChoice.title(for: "max", in: maxModel), "最高")
         XCTAssertEqual(ReasoningChoice.title(for: "persistent", fallback: "Persistent"), "持久")
         XCTAssertEqual(ReasoningChoice.title(for: "persistent", fallback: "Long Task"), "Long Task")
         XCTAssertEqual(L10n.Settings.followUpDesktop, "跟随桌面端设置")
