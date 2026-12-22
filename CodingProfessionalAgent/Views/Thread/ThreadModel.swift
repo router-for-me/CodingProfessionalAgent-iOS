@@ -145,6 +145,28 @@ final class ThreadModel {
         subAgent == nil && (latchedIsBotSession || client.isBotSession(sessionId))
     }
 
+    var runtimeModelId: String? {
+        bot?.modelId ?? session?.modelId
+    }
+
+    // Keep the stored value during initial sync. Once the catalog is available,
+    // a revoked level must not be sent on either a new prompt or an edit.
+    var runtimeReasoningEffort: String? {
+        // A configured Bot overrides the delegated value in BeforeSessionRun.
+        if let configured = bot?.reasoningEffort, !configured.isEmpty { return configured }
+        let effort = session?.reasoningEffort
+        guard let model = client.model(id: runtimeModelId ?? client.defaults.modelId) else { return effort }
+        let resolved = client.resolvedReasoning(effort, for: model, forBot: isBotSession)
+        return resolved.isEmpty ? (effort == nil ? nil : "off") : resolved
+    }
+
+    private func validateBotReasoning() throws {
+        if let bot, bot.reasoningEffort == "persistent", let model = client.model(id: bot.modelId),
+           !model.reasoningLevels.contains(where: { $0.id == "persistent" }) {
+            throw DesktopClientError.remote(L10n.Bot.persistentUnavailable)
+        }
+    }
+
     var subAgentRecord: SubAgentRecord? {
         subAgent.flatMap { client.subAgent(parentSessionId: $0.parentSessionId, id: $0.agentId) }
     }
@@ -297,12 +319,12 @@ final class ThreadModel {
         guard !isDeleted else {
             throw DesktopClientError.remote(L10n.Thread.deletedMessage)
         }
+        try validateBotReasoning()
         wasStopped = false
         let entryId = UUID().uuidString.lowercased()
         let now = Date().milliseconds
         let session = self.session
         let isBot = isBotSession
-        let botRecord = bot
         let optimisticPending: String? = isRunning
             ? (isBot ? FollowUpStatus.queue.rawValue : FollowUpStatus.pending.rawValue)
             : nil
@@ -320,8 +342,8 @@ final class ThreadModel {
             text: text,
             projectId: isBot ? nil : session?.projectId,
             branch: isBot ? nil : session?.branch,
-            modelId: isBot ? (botRecord?.modelId ?? session?.modelId) : session?.modelId,
-            reasoningEffort: isBot ? (botRecord?.reasoningEffort ?? session?.reasoningEffort) : session?.reasoningEffort,
+            modelId: runtimeModelId,
+            reasoningEffort: runtimeReasoningEffort,
             speed: isBot ? nil : session?.speed,
             userEntryId: entryId,
             userEntryCreatedAt: now,
@@ -348,6 +370,7 @@ final class ThreadModel {
         guard subAgent == nil, !isRunning else {
             throw DesktopClientError.remote(L10n.ErrorMessage.editWhileRunning)
         }
+        try validateBotReasoning()
         guard let index = entries.firstIndex(where: { $0.id == entryId && $0.kind == .user }) else {
             throw DesktopClientError.remote(L10n.ErrorMessage.editMessageGone)
         }
@@ -369,15 +392,14 @@ final class ThreadModel {
         )
         applyPendingEdit()
         let isBot = isBotSession
-        let botRecord = bot
         do {
             try await client.delegateRun(DelegateRunRequest(
                 sessionId: sessionId,
                 text: text,
                 projectId: isBot ? nil : session?.projectId,
                 branch: isBot ? nil : session?.branch,
-                modelId: isBot ? (botRecord?.modelId ?? session?.modelId) : session?.modelId,
-                reasoningEffort: isBot ? (botRecord?.reasoningEffort ?? session?.reasoningEffort) : session?.reasoningEffort,
+                modelId: runtimeModelId,
+                reasoningEffort: runtimeReasoningEffort,
                 speed: isBot ? nil : session?.speed,
                 userEntryId: entryId,
                 userEntryCreatedAt: now,
@@ -676,7 +698,11 @@ final class ThreadModel {
     private func performReloads() async {
         guard !isReloading else { return }
         isReloading = true
-        defer { isReloading = false }
+        defer {
+            isReloading = false
+            // Reactivation can queue work while the cancelled load still owns the slot.
+            if reloadRequested && isActive && !isDeleted { startReloadExecution() }
+        }
         while reloadRequested && !Task.isCancelled {
             reloadRequested = false
             let authoritative = pendingAuthoritativeReload
@@ -703,7 +729,12 @@ final class ThreadModel {
             if let subAgent, authoritative {
                 try? await client.refreshSubAgents(parentSessionId: subAgent.parentSessionId)
             }
-            let rawPersisted = try await client.loadEntries(sessionId: sessionId)
+            let rawPersisted = try await client.loadEntries(sessionId: sessionId) {
+                guard self.subAgent == nil else { return }
+                self.latchedIsBotSession = true
+                self.askMonitorTask?.cancel()
+            }
+            guard !isDeleted else { return }
             let rawPersistedIds = Set(rawPersisted.map(\.id))
             removedEntryIds.formIntersection(rawPersistedIds)
             let persisted = rawPersisted.filter { !removedEntryIds.contains($0.id) }

@@ -317,8 +317,7 @@ private struct SubAgentContent: View {
             let model = client.model(id: record.modelId)
             parts.append(model?.label ?? record.modelId)
             if let effort = record.reasoningEffort, !effort.isEmpty {
-                let fallback = model?.reasoningLevels.first { $0.id == effort }?.fallbackLabel
-                parts.append(ReasoningChoice.title(for: effort, fallback: fallback))
+                parts.append(ReasoningChoice.title(for: effort, in: model))
             }
         }
         let isFast = record.map { record in

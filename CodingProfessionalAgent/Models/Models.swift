@@ -157,8 +157,26 @@ struct ReasoningChoice: Identifiable, Hashable {
     let id: String
     let title: String
 
-    static func title(for id: String, fallback: String? = nil) -> String {
-        switch id.lowercased() {
+    var isPersistent = false
+
+    static let canonicalOrder = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
+
+    static func title(for effort: String, in model: RemoteModel?) -> String {
+        let normalized = effort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let level = model?.reasoningLevels.first {
+            $0.id.lowercased() == normalized || $0.requestValue?.lowercased() == normalized
+        }
+        return level?.title ?? title(for: normalized, fallback: effort)
+    }
+
+    static func title(for id: String, fallback: String? = nil, labelKey: String? = nil) -> String {
+        let normalized = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if labelKey == nil, let fallback, !fallback.isEmpty,
+           fallback.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != normalized {
+            return fallback
+        }
+        if labelKey == "composer.reasoning.persistent" { return L10n.Model.reasoningPersistent }
+        return switch normalized {
         case "off": L10n.Model.reasoningOff
         case "minimal": L10n.Model.reasoningMinimal
         case "low": L10n.Model.reasoningLow
@@ -166,6 +184,7 @@ struct ReasoningChoice: Identifiable, Hashable {
         case "high": L10n.Model.reasoningHigh
         case "xhigh": L10n.Model.reasoningXhigh
         case "max": "Max"
+        case "persistent": L10n.Model.reasoningPersistent
         case "ultra": "Ultra"
         default: fallback ?? id
         }

@@ -89,7 +89,17 @@ struct BotFormSheet: View {
 
     private var reasoningOptions: [ReasoningChoice] {
         guard let client = activeClient else { return [] }
-        return client.reasoningChoices(for: client.model(id: modelId))
+        return client.reasoningChoices(for: client.model(id: modelId), forBot: true)
+    }
+
+    private var defaultReasoning: String {
+        guard let client = activeClient else { return "" }
+        return Self.defaultReasoning(for: client, modelId: modelId)
+    }
+
+    private var showsRevokedPersistent: Bool {
+        isEditing && modelId == originalModelId && reasoningEffort == "persistent"
+            && activeClient?.model(id: modelId) != nil && !reasoningOptions.contains { $0.id == "persistent" }
     }
 
     private var trimmedName: String {
@@ -156,27 +166,36 @@ struct BotFormSheet: View {
                     }
                     .disabled(modelOptions.isEmpty)
 
-                    if !reasoningOptions.isEmpty {
+                    if !reasoningOptions.isEmpty || showsRevokedPersistent {
                         Picker(L10n.Bot.reasoningLabel, selection: Binding(
                             get: {
+                                if showsRevokedPersistent { return reasoningEffort }
                                 if reasoningEffort.isEmpty && isEditing {
                                     return ""
                                 }
                                 return reasoningOptions.contains(where: { $0.id == reasoningEffort })
                                     ? reasoningEffort
-                                    : (reasoningOptions.first?.id ?? "")
+                                    : defaultReasoning
                             },
                             set: { next in
                                 reasoningEffort = next
                                 hasEditedReasoning = true
                             }
                         )) {
-                            if isEditing && reasoningEffort.isEmpty {
-                                Text(L10n.Common.defaultModel).tag("")
+                            if showsRevokedPersistent {
+                                Text(L10n.Model.reasoningPersistent).tag("persistent")
+                            }
+                            if isEditing && (reasoningEffort.isEmpty || reasoningOptions.isEmpty) {
+                                Text(L10n.Common.default).tag("")
                             }
                             ForEach(reasoningOptions) { option in
                                 Text(option.title).tag(option.id)
                             }
+                        }
+                        if showsRevokedPersistent {
+                            Text(L10n.Bot.persistentUnavailable)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -232,13 +251,13 @@ struct BotFormSheet: View {
             }
             .onChange(of: modelId) { _, nextModelId in
                 guard let client = activeClient else { return }
-                let choices = client.reasoningChoices(for: client.model(id: nextModelId))
+                let choices = client.reasoningChoices(for: client.model(id: nextModelId), forBot: true)
                 if choices.isEmpty {
                     if client.model(id: nextModelId) != nil {
                         reasoningEffort = ""
                     }
                 } else if !choices.contains(where: { $0.id == reasoningEffort }) {
-                    reasoningEffort = choices.first?.id ?? ""
+                    reasoningEffort = defaultReasoning
                 }
             }
         }
@@ -272,7 +291,7 @@ struct BotFormSheet: View {
                 }
                 return isEditing && !hasEditedReasoning && trimmedModel == originalModelId
                     ? originalReasoningEffort
-                    : reasoningOptions.first?.id
+                    : defaultReasoning
             }
             return nil
         }()
@@ -333,11 +352,6 @@ struct BotFormSheet: View {
     }
 
     private static func defaultReasoning(for client: DesktopClient, modelId: String) -> String {
-        let choices = client.reasoningChoices(for: client.model(id: modelId))
-        let configured = client.defaults.reasoningLevel
-        if choices.contains(where: { $0.id == configured }) {
-            return configured
-        }
-        return choices.first?.id ?? ""
+        client.resolvedReasoning(nil, for: client.model(id: modelId), forBot: true)
     }
 }

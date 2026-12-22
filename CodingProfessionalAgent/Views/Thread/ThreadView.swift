@@ -132,10 +132,8 @@ private struct ThreadContent: View {
             var parts = [client.connection.displayName]
             let modelLabel = currentModel?.label ?? currentModelId
             if !modelLabel.isEmpty {
-                let reasoning = model.bot?.reasoningEffort ?? model.session?.reasoningEffort
-                if let reasoning, !reasoning.isEmpty {
-                    let localizedReasoning = reasoningChoices.first { $0.id == reasoning }?.title
-                        ?? ReasoningChoice.title(for: reasoning, fallback: nil)
+                if let reasoning = model.runtimeReasoningEffort {
+                    let localizedReasoning = ReasoningChoice.title(for: reasoning, in: currentModel)
                     parts.append("\(modelLabel) · \(localizedReasoning)")
                 } else {
                     parts.append(modelLabel)
@@ -172,10 +170,7 @@ private struct ThreadContent: View {
     }
 
     private var currentReasoning: String {
-        if let effort = model.session?.reasoningEffort, !effort.isEmpty {
-            return effort
-        }
-        return client.defaults.reasoningLevel
+        model.runtimeReasoningEffort ?? client.resolvedReasoning(nil, for: currentModel)
     }
 
     private var currentSpeed: SpeedMode {
@@ -310,6 +305,9 @@ private struct ThreadContent: View {
             }
             .onChange(of: sheetModelId) {
                 normalizeSheetSelection()
+            }
+            .onChange(of: client.reasoningChoices(for: client.model(id: sheetModelId))) {
+                if showsModelSheet { normalizeSheetSelection() }
             }
             .onChange(of: router.externalNavigationRevision) { _, _ in
                 showsAttachmentMenu = false
@@ -896,6 +894,10 @@ private struct ThreadContent: View {
     // Applies the level picked in the slider; allowed during a run, like the desktop's model menu.
     private func applyPickedReasoning() {
         guard let picked = pickedReasoning else { return }
+        guard reasoningChoices.contains(where: { $0.id == picked }) else {
+            pickedReasoning = nil
+            return
+        }
         let pick = reasoningPicks
         let previous = reasoningUpdate
         let sessionId = model.sessionId
@@ -931,13 +933,7 @@ private struct ThreadContent: View {
     // Keeps reasoning level and speed valid for the model picked in the sheet.
     private func normalizeSheetSelection() {
         let selected = client.model(id: sheetModelId)
-        let choices = client.reasoningChoices(for: selected)
-        if !choices.contains(where: { $0.id == sheetReasoning }) {
-            sheetReasoning = choices.first { $0.id == client.defaults.reasoningLevel }?.id
-                ?? choices.first { $0.id == "medium" }?.id
-                ?? choices.last?.id
-                ?? ""
-        }
+        sheetReasoning = client.resolvedReasoning(sheetReasoning, for: selected)
         if sheetSpeed == .fast, selected?.supportsFast != true {
             sheetSpeed = .standard
         }

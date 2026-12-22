@@ -506,9 +506,9 @@ final class DesktopClient: Identifiable {
             guard current == generation else { return }
             switch message {
             case .string(let text):
-                ingestServerMessage(Data(text.utf8))
+                await ingestSocketMessage(Data(text.utf8), generation: current)
             case .data(let data):
-                ingestServerMessage(data)
+                await ingestSocketMessage(data, generation: current)
             @unknown default:
                 break
             }
@@ -654,7 +654,7 @@ final class DesktopClient: Identifiable {
                 return
             }
             guard current == generation else { return }
-            ingestServerMessage(data)
+            await ingestSocketMessage(data, generation: current)
         }
     }
 
@@ -755,8 +755,23 @@ final class DesktopClient: Identifiable {
 
     // MARK: - Messages
 
+    // Await large decodes in the receive loop to preserve event order without blocking the UI.
+    private func ingestSocketMessage(_ data: Data, generation current: Int) async {
+        if data.count < 64 * 1024 {
+            ingestServerMessage(data)
+            return
+        }
+        let message = await Task.detached(priority: .userInitiated) { JSONValue.parse(data) }.value
+        guard current == generation, let message else { return }
+        handleServerMessage(message)
+    }
+
     func ingestServerMessage(_ data: Data) {
         guard let message = JSONValue.parse(data) else { return }
+        handleServerMessage(message)
+    }
+
+    private func handleServerMessage(_ message: JSONValue) {
         switch message["type"]?.stringValue {
         case "hello":
             serverClientId = message["clientId"]?.stringValue
@@ -2062,13 +2077,22 @@ final class DesktopClient: Identifiable {
 
     // Reasoning level preselected for `model` in a new conversation in a project.
     func preferredReasoning(for model: RemoteModel?, projectId: String?) -> String {
-        let choices = reasoningChoices(for: model)
         let lastUsed = lastUsedSession(projectId: projectId)
         // The last used level only applies to the model it was used with.
         let lastReasoning = lastUsed?.modelId == model?.id ? lastUsed?.reasoningEffort : nil
-        return [lastReasoning, defaults.reasoningLevel, "medium"]
-            .compactMap { id in choices.first { $0.id == id }?.id }
-            .first ?? choices.last?.id ?? ""
+        return resolvedReasoning(lastReasoning, for: model)
+    }
+
+    // Persistent is opt-in unless it is the model's only choice. Send the catalog ID,
+    // not the provider request value: the desktop owns the protocol mapping.
+    func resolvedReasoning(_ requested: String?, for model: RemoteModel?, forBot: Bool = false) -> String {
+        let choices = reasoningChoices(for: model, forBot: forBot)
+        if let choice = choices.first(where: { $0.id == requested }) { return choice.id }
+        if let choice = choices.first(where: { $0.id == defaults.reasoningLevel }) { return choice.id }
+        let ordinary = choices.filter { !$0.isPersistent }
+        let pool = ordinary.isEmpty ? choices : ordinary
+        guard !pool.isEmpty else { return "" }
+        return pool[forBot ? 0 : pool.count / 2].id
     }
 
     static let buildingSystemPromptStatus = "building-system-prompt"
@@ -2104,26 +2128,78 @@ final class DesktopClient: Identifiable {
         return models.first { $0.id == id }
     }
 
-    func reasoningChoices(for model: RemoteModel?) -> [ReasoningChoice] {
+    func reasoningChoices(for model: RemoteModel?, forBot: Bool = false) -> [ReasoningChoice] {
         guard let model else { return [] }
-        let allowed = defaults.enabledReasoningLevels[model.id]
-        return model.reasoningLevels
-            .filter { $0.id.lowercased() != "ultra" }
+        // BotFormModal uses the enabled model's own levels, not the composer allowlist.
+        let allowed = forBot ? nil : defaults.enabledReasoningLevels[model.id]
+        var seen = Set<String>()
+        let choices = model.reasoningLevels
+            .filter { !$0.id.isEmpty && $0.id.lowercased() != "ultra" && seen.insert($0.id).inserted }
             .filter { allowed?.contains($0.id) ?? true }
-            .map { ReasoningChoice(id: $0.id, title: ReasoningChoice.title(for: $0.id, fallback: $0.fallbackLabel)) }
+            .map { ReasoningChoice(id: $0.id, title: $0.title, isPersistent: $0.isPersistent) }
+        if forBot { return choices }
+        let order = ReasoningChoice.canonicalOrder
+        return choices.sorted {
+            (order.firstIndex(of: $0.id) ?? order.count) < (order.firstIndex(of: $1.id) ?? order.count)
+        }
     }
 
     // MARK: - Sessions
 
-    func loadEntries(sessionId: String) async throws -> [ConversationEntry] {
-        let value = try await call("session:get", [.string(sessionId)])
-        mergeSubAgents(parentSessionId: sessionId, snapshot: value["subAgents"]?.decodeList(SubAgentRecord.self) ?? [])
-        return value["entries"]?.decodeList(ConversationEntry.self) ?? []
+    func loadEntries(sessionId: String, onBotSnapshot: () -> Void = {}) async throws -> [ConversationEntry] {
+        // The desktop identifies Bots even before the session list syncs. Older desktops
+        // ignore the view and send one complete snapshot without a cursor.
+        let current = generation
+        var pages: [[ConversationEntry]] = []
+        var agents: [SubAgentRecord] = []
+        var before: Int?
+        var historyVersion: String?
+        var didRestart = false
+        while true {
+            try Task.checkCancellation()
+            var options: [String: JSONValue] = ["view": "bot-chat-v1"]
+            if let before { options["beforeIndex"] = .number(Double(before)) }
+            let value = try await call("session:get", [.string(sessionId), .object(options)])
+            guard current == generation, isConnected else { throw DesktopClientError.notConnected }
+            try Task.checkCancellation()
+            let version = value["historyVersion"]?.stringValue
+            if before == nil {
+                historyVersion = version
+                if value["botId"]?.stringValue?.isEmpty == false { onBotSnapshot() }
+                agents = value["subAgents"]?.decodeList(SubAgentRecord.self) ?? []
+            } else if version != historyVersion {
+                // An edit or truncation invalidated the tail. Never splice two histories.
+                guard !didRestart, version != nil else {
+                    throw DesktopClientError.remote(L10n.ErrorMessage.invalidHistoryPage)
+                }
+                didRestart = true
+                pages.removeAll()
+                before = nil
+                continue
+            }
+            let entries = await Task.detached(priority: .userInitiated) {
+                value["entries"]?.decodeList(ConversationEntry.self) ?? []
+            }.value
+            guard current == generation, isConnected else { throw DesktopClientError.notConnected }
+            if (before != nil || value["nextBeforeIndex"] != nil) && entries.isEmpty {
+                throw DesktopClientError.remote(L10n.ErrorMessage.invalidHistoryPage)
+            }
+            pages.append(entries)
+            guard let next = value["nextBeforeIndex"] else { break }
+            guard let number = next.doubleValue, let index = Int(exactly: number),
+                  index > 0, index < (before ?? Int.max) else {
+                throw DesktopClientError.remote(L10n.ErrorMessage.invalidHistoryPage)
+            }
+            before = index
+        }
+        try Task.checkCancellation()
+        mergeSubAgents(parentSessionId: sessionId, snapshot: agents)
+        return pages.count == 1 ? pages[0] : pages.reversed().flatMap { $0 }
     }
 
     // Reloads the stored sub-agents of a conversation, e.g. for a sub-agent view after reconnecting.
     func refreshSubAgents(parentSessionId: String) async throws {
-        let value = try await call("session:get", [.string(parentSessionId)])
+        let value = try await call("session:get", [.string(parentSessionId), ["view": "subagents-v1"]])
         mergeSubAgents(parentSessionId: parentSessionId, snapshot: value["subAgents"]?.decodeList(SubAgentRecord.self) ?? [])
     }
 

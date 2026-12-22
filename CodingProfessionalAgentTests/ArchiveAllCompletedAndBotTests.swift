@@ -532,6 +532,208 @@ final class ArchiveAllCompletedAndBotTests: XCTestCase {
         ))
     }
 
+    func testBotHistoryReassemblesOlderPagesAndRefreshesAgentsWithoutHistory() async throws {
+        let server = try MockBotDesktopServer { id, options in
+            if id == "old-desktop" {
+                let text = String(repeating: "x", count: 100_000)
+                return ["entries": [["id": "legacy", "kind": "user", "content": [["type": "text", "text": .string(text)]]]]]
+            }
+            if options?["view"]?.stringValue == "subagents-v1" {
+                return ["subAgents": [["id": "worker", "status": "completed", "updatedAt": 20]]]
+            }
+            guard options?["view"]?.stringValue == "bot-chat-v1" else { return .null }
+            if options?["beforeIndex"]?.doubleValue == 2 {
+                return ["entries": [
+                    ["id": "wake", "kind": "user", "visibility": "internal"],
+                    ["id": "notify", "kind": "assistant", "visibility": "internal", "content": [
+                        ["type": "toolCall", "name": "bot_notify_user", "id": "t", "arguments": ["message": "wrong"]],
+                    ]],
+                ]]
+            }
+            return [
+                "entries": [
+                    ["id": "failure", "kind": "toolResult", "toolCallId": "t", "isError": true],
+                    ["id": "answer", "kind": "assistant", "visibility": "visible", "content": [["type": "text", "text": "ready"]]],
+                ],
+                "subAgents": [["id": "worker", "status": "running", "updatedAt": 10]],
+                "nextBeforeIndex": 2,
+            ]
+        }
+        defer { server.stop() }
+        let client = DesktopClient(connection: DesktopConnection(name: "Local", host: "127.0.0.1", port: Int(server.port), icon: .laptop))
+        defer { client.stop() }
+        client.start()
+        try await waitUntil("connected") { client.isConnected }
+
+        // A notification can arrive before session:listSessions identifies the Bot.
+        let entries = try await client.loadEntries(sessionId: "bot")
+        XCTAssertEqual(entries.map(\.id), ["wake", "notify", "failure", "answer"])
+        let turns = BotProjection.groupTurns(entries, isRunActive: false)
+        XCTAssertEqual(turns.count, 1)
+        XCTAssertEqual(client.subAgent(parentSessionId: "bot", id: "worker")?.status, "running")
+        try await client.refreshSubAgents(parentSessionId: "bot")
+        XCTAssertEqual(client.subAgent(parentSessionId: "bot", id: "worker")?.status, "completed")
+        let old = try await client.loadEntries(sessionId: "old-desktop")
+        XCTAssertEqual(old.map(\.id), ["legacy"])
+        XCTAssertEqual(old.first?.text.count, 100_000)
+    }
+
+    func testBotHistoryRestartsAfterEditAndIdentifiesColdNotification() async throws {
+        let requests = OSAllocatedUnfairLock(initialState: 0)
+        let server = try MockBotDesktopServer { _, options in
+            let first = requests.withLock { count in
+                count += 1
+                return count == 1
+            }
+            if first {
+                return ["botId": "b", "historyVersion": "old", "entries": [["id": "removed", "kind": "assistant"]], "nextBeforeIndex": 1]
+            }
+            if options?["beforeIndex"] != nil {
+                return ["botId": "b", "historyVersion": "new", "entries": [["id": "edited", "kind": "user"]]]
+            }
+            return ["botId": "b", "historyVersion": "new", "entries": [["id": "edited", "kind": "user"], ["id": "fresh", "kind": "assistant"]]]
+        }
+        defer { server.stop() }
+        let client = DesktopClient(connection: DesktopConnection(name: "Local", host: "127.0.0.1", port: Int(server.port), icon: .laptop))
+        defer { client.stop() }
+        client.start()
+        try await waitUntil("synced") { client.hasSynced }
+        let thread = ThreadModel(client: client, sessionId: "unlisted")
+        thread.activate()
+        defer { thread.deactivate() }
+        try await waitUntil("history loaded") { !thread.isLoading }
+        XCTAssertTrue(thread.isBotSession)
+        XCTAssertEqual(thread.entries.map(\.id), ["edited", "fresh"])
+    }
+
+    func testReactivationWhileAHistoryLoadIsCancelled() async throws {
+        let started = OSAllocatedUnfairLock(initialState: false)
+        let resume = DispatchSemaphore(value: 0)
+        let server = try MockBotDesktopServer { _, _ in
+            let first = started.withLock { flag in
+                defer { flag = true }
+                return !flag
+            }
+            if first { _ = resume.wait(timeout: .now() + 3) }
+            return ["entries": [["id": first ? "cancelled" : "current", "kind": "user"]]]
+        }
+        defer { server.stop() }
+        let client = DesktopClient(connection: DesktopConnection(name: "Local", host: "127.0.0.1", port: Int(server.port), icon: .laptop))
+        defer { client.stop() }
+        client.start()
+        try await waitUntil("synced") { client.hasSynced }
+        let thread = ThreadModel(client: client, sessionId: "s")
+        thread.activate()
+        defer { thread.deactivate() }
+        try await waitUntil("first request in flight") { started.withLock { $0 } }
+        thread.deactivate()
+        thread.activate()
+        resume.signal()
+        try await waitUntil("reactivated load completed", timeout: 1.5) { !thread.isLoading }
+        XCTAssertEqual(thread.entries.first?.id, "current")
+    }
+
+    func testBotHistoryRejectsNonAdvancingCursorAndMissingPage() async throws {
+        let server = try MockBotDesktopServer { id, options in
+            if id == "missing", options?["beforeIndex"] != nil { return .null }
+            return ["entries": [["id": "tail", "kind": "user"]], "nextBeforeIndex": 1]
+        }
+        defer { server.stop() }
+        let client = DesktopClient(connection: DesktopConnection(name: "Local", host: "127.0.0.1", port: Int(server.port), icon: .laptop))
+        defer { client.stop() }
+        client.start()
+        try await waitUntil("connected") { client.isConnected }
+        for id in ["repeated", "missing"] {
+            do {
+                _ = try await client.loadEntries(sessionId: id)
+                XCTFail("Must not replace a conversation with a partial snapshot")
+            } catch {
+                XCTAssertTrue(client.isConnected)
+            }
+        }
+    }
+
+    func testOnlyPersistentModelResolvesMissingEffortAndRevokedBotDoesNotDelegate() async throws {
+        let server = try MockBotDesktopServer()
+        defer { server.stop() }
+        server.models = [["id": "m", "reasoningLevels": [["id": "persistent"]]]]
+        server.appState = ["settings": ["reasoningLevel": "medium"]]
+        server.sessions = [["id": "chat", "modelId": "m"]]
+        let client = DesktopClient(connection: DesktopConnection(name: "Local", host: "127.0.0.1", port: Int(server.port), icon: .laptop))
+        defer { client.stop() }
+        client.start()
+        try await waitUntil("synced") { client.hasSynced }
+        let chat = ThreadModel(client: client, sessionId: "chat")
+        try await chat.send("go", skillReferences: [])
+        XCTAssertEqual(server.delegateRunCalls.last?["reasoningEffort"]?.stringValue, "persistent")
+        let bot = try await client.createBot(CreateBotRequest(name: "Worker", modelId: "m", reasoningEffort: "persistent", systemPrompt: "Help"))
+        server.models = [["id": "m", "reasoningLevels": [["id": "low"]]]]
+        await client.resync()
+        let thread = ThreadModel(client: client, sessionId: bot.sessionId)
+        do {
+            try await thread.send("go", skillReferences: [])
+            XCTFail("The desktop Bot policy would override a local fallback")
+        } catch {
+            XCTAssertFalse(error.localizedDescription.isEmpty)
+        }
+        XCTAssertTrue(thread.entries.isEmpty)
+        XCTAssertEqual(server.delegateRunCalls.count, 1)
+    }
+
+    func testPersistentFollowsModelSettingsAndBotConfiguration() async throws {
+        let server = try MockBotDesktopServer()
+        defer { server.stop() }
+        server.models = [["id": "m", "reasoningLevels": [
+            ["id": "persistent", "labelKey": "composer.reasoning.persistent", "requestValue": "persistent"],
+            ["id": "low"],
+        ]]]
+        server.sessions = [["id": "bot", "botId": "b", "modelId": "m", "reasoningEffort": "persistent"]]
+        let settings: JSONValue = ["m": ["enabledReasoningLevels": ["low"]]]
+        server.appState = ["settings": ["reasoningLevel": "persistent", "modelSettings": ["enableAll": true, "models": settings]]]
+        let client = DesktopClient(connection: DesktopConnection(name: "Local", host: "127.0.0.1", port: Int(server.port), icon: .laptop))
+        defer { client.stop() }
+        client.start()
+        try await waitUntil("synced") { client.hasSynced }
+        let model = try XCTUnwrap(client.model(id: "m"))
+        XCTAssertEqual(client.preferredReasoning(for: model, projectId: nil), "persistent")
+        server.appState = ["settings": ["reasoningLevel": "persistent", "modelSettings": ["enableAll": false, "models": settings]]]
+        await client.resync()
+        XCTAssertEqual(client.preferredReasoning(for: model, projectId: nil), "low")
+        let bot = ThreadModel(client: client, sessionId: "bot")
+        try await bot.send("hello", skillReferences: [])
+        XCTAssertEqual(server.delegateRunCalls.last?["reasoningEffort"]?.stringValue, "persistent")
+    }
+
+    func testPersistentCatalogSelectionAndDelegatedRun() async throws {
+        let server = try MockBotDesktopServer()
+        defer { server.stop() }
+        server.models = [
+            ["id": "m", "reasoningLevels": [["id": "high"], ["id": "low"], ["id": "high"], ["id": "ultra"], ["id": "persistent"]]],
+            ["id": "only", "reasoningLevels": [["id": "persistent"]]],
+            ["id": "alias", "reasoningLevels": [["id": "low"], ["id": "special", "requestValue": "persistent"]]],
+        ]
+        let client = DesktopClient(connection: DesktopConnection(name: "Local", host: "127.0.0.1", port: Int(server.port), icon: .laptop))
+        defer { client.stop() }
+        client.start()
+        try await waitUntil("synced") { client.hasSynced }
+        let model = try XCTUnwrap(client.model(id: "m"))
+        XCTAssertEqual(client.reasoningChoices(for: model).map(\.id), ["low", "high", "persistent"])
+        XCTAssertEqual(client.preferredReasoning(for: model, projectId: nil), "high")
+        XCTAssertEqual(client.preferredReasoning(for: client.model(id: "only"), projectId: nil), "persistent")
+        XCTAssertEqual(client.preferredReasoning(for: client.model(id: "alias"), projectId: nil), "low")
+
+        server.sessions = [["id": "chat", "modelId": "m", "reasoningEffort": "persistent", "updatedAt": 100]]
+        await client.resync()
+        XCTAssertEqual(client.preferredReasoning(for: model, projectId: nil), "persistent")
+        let chat = ThreadModel(client: client, sessionId: "chat")
+        try await chat.send("go", skillReferences: [])
+        XCTAssertEqual(server.delegateRunCalls.last?["reasoningEffort"]?.stringValue, "persistent")
+        server.models = [["id": "m", "reasoningLevels": [["id": "low"]]]]
+        await client.resync()
+        try await chat.send("continue", skillReferences: [])
+        XCTAssertEqual(server.delegateRunCalls.last?["reasoningEffort"]?.stringValue, "low")
+    }
+
     func testBotThreadModelSendsQueueFollowUpModeAndDisablesResume() async throws {
         let server = try MockBotDesktopServer()
         defer { server.stop() }
@@ -667,6 +869,11 @@ private final class MockBotDesktopServer: @unchecked Sendable {
         set { lock.withLock { _models = newValue } }
     }
 
+    var appState: JSONValue {
+        get { lock.withLock { _appState } }
+        set { lock.withLock { _appState = newValue } }
+    }
+
     var supportsBotRpc: Bool {
         get { lock.withLock { _supportsBotRpc } }
         set { lock.withLock { _supportsBotRpc = newValue } }
@@ -685,7 +892,10 @@ private final class MockBotDesktopServer: @unchecked Sendable {
         lock.withLock { _delegateRunCalls }
     }
 
-    init() throws {
+    private let snapshot: @Sendable (String, JSONValue?) -> JSONValue
+
+    init(snapshot: @escaping @Sendable (String, JSONValue?) -> JSONValue = { _, _ in .null }) throws {
+        self.snapshot = snapshot
         listener = try NWListener(using: .tcp, on: .any)
         let ready = DispatchSemaphore(value: 0)
         listener.stateUpdateHandler = { [weak self] state in
@@ -828,6 +1038,8 @@ private final class MockBotDesktopServer: @unchecked Sendable {
         }
 
         switch method {
+        case "session:get":
+            reply(snapshot(args.first?.stringValue ?? "", args.dropFirst().first))
         case "session:getActiveRuns":
             reply(.array(activeRuns))
         case "session:listSessions":

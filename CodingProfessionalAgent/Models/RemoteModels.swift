@@ -141,6 +141,16 @@ struct RemoteModel: Decodable, Identifiable, Hashable, Sendable {
     struct ReasoningOption: Decodable, Hashable, Sendable {
         let id: String
         let fallbackLabel: String?
+        let requestValue: String?
+        let labelKey: String?
+
+        var isPersistent: Bool {
+            [id, requestValue].contains { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "persistent" }
+        }
+
+        var title: String {
+            ReasoningChoice.title(for: id, fallback: fallbackLabel, labelKey: labelKey)
+        }
     }
 
     let id: String
@@ -603,7 +613,8 @@ struct RemoteDefaults: Equatable, Sendable {
             // Like the desktop, per-model overrides only apply when "enable all models" is off.
             let isAllEnabled = modelSettings["enableAll"]?.boolValue != false
             for (id, config) in modelSettings["models"]?.objectValue ?? [:] {
-                if !isAllEnabled, let window = config["contextWindow"]?.doubleValue, window.isFinite, window > 0 {
+                guard !isAllEnabled else { continue }
+                if let window = config["contextWindow"]?.doubleValue, window.isFinite, window > 0 {
                     contextWindows[id] = window.rounded(.down)
                 }
                 if config["enabled"]?.boolValue == false {

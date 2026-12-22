@@ -647,6 +647,7 @@ enum L10n {
         static var reasoningMedium: String { L10n.string("model.reasoning.medium") }
         static var reasoningHigh: String { L10n.string("model.reasoning.high") }
         static var reasoningXhigh: String { L10n.string("model.reasoning.xhigh") }
+        static var reasoningPersistent: String { L10n.string("model.reasoning.persistent") }
         static var speedStandard: String { L10n.string("model.speed.standard") }
         static var speedFast: String { L10n.string("model.speed.fast") }
         static var workLocationLocal: String { L10n.string("model.workLocation.local") }
@@ -676,6 +677,7 @@ enum L10n {
         static var nameLabel: String { L10n.string("bot.form.nameLabel") }
         static var namePlaceholder: String { L10n.string("bot.form.namePlaceholder") }
         static var modelLabel: String { L10n.string("bot.form.modelLabel") }
+        static var persistentUnavailable: String { L10n.string("bot.form.persistentUnavailable") }
         static var reasoningLabel: String { L10n.string("bot.form.reasoningLabel") }
         static var systemPromptLabel: String { L10n.string("bot.form.systemPromptLabel") }
         static var systemPromptPlaceholder: String { L10n.string("bot.form.systemPromptPlaceholder") }
@@ -691,6 +693,7 @@ enum L10n {
 
     enum ErrorMessage {
         static var invalidAddress: String { L10n.string("error.desktop.invalidAddress") }
+        static var invalidHistoryPage: String { L10n.string("error.desktop.invalidHistoryPage") }
         static var notConnected: String { L10n.string("error.desktop.notConnected") }
         static var unauthorized: String { L10n.string("error.desktop.unauthorized") }
         static func http(_ code: Int) -> String { L10n.format("error.desktop.http", code) }

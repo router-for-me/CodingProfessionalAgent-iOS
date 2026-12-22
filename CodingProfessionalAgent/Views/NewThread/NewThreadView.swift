@@ -211,6 +211,9 @@ struct NewThreadView: View {
         .onChange(of: client?.models) {
             applyDefaults()
         }
+        .onChange(of: client?.defaults.enabledReasoningLevels) {
+            applyDefaults()
+        }
         .onChange(of: modelId) {
             applyDefaults()
         }
@@ -366,13 +369,15 @@ struct NewThreadView: View {
         let project = effectiveProjectId(for: client)
         let selectedBranch = branches.isEmpty || branch.isEmpty ? nil : branch
         let model = modelId.isEmpty ? nil : modelId
-        let effort = reasoning.isEmpty ? nil : reasoning
+        let selectedReasoning = reasoning
         let speedValue = client.model(id: modelId)?.supportsFast == true ? speed.rawValue : SpeedMode.standard.rawValue
 
         Task {
             do {
                 // Files go to the desktop first, so a failed upload leaves no empty conversation behind.
                 let filePaths = try await client.uploadAttachments(sentAttachments.uploads, sessionId: sessionId)
+                let resolved = client.resolvedReasoning(selectedReasoning, for: client.model(id: model))
+                let effort = resolved.isEmpty ? nil : resolved
                 try await client.createSession(
                     id: sessionId,
                     // Like the desktop, a prompt without text is named after its first attachment.
