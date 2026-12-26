@@ -9,7 +9,7 @@ struct AdvancedSettingsSheet: View {
     @Binding var reasoning: String
     let supportsFast: Bool
     @Binding var speed: SpeedMode
-    // Like the desktop's model menu, only the reasoning level can change while a run is active.
+    // A running conversation locks only the model picker.
     var isRunActive = false
 
     private var modelName: String {
@@ -81,8 +81,6 @@ struct AdvancedSettingsSheet: View {
                     }
                     .pickerStyle(.inline)
                 }
-                .disabled(isRunActive)
-                .opacity(isRunActive ? 0.4 : 1)
                 .background(Theme.groupedRow, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
                 .padding(.top, 34)
             }

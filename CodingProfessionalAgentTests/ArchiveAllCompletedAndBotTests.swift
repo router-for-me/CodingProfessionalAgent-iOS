@@ -938,7 +938,7 @@ final class ArchiveAllCompletedAndBotTests: XCTestCase {
     }
 }
 
-private final class MockBotDesktopServer: @unchecked Sendable {
+final class MockBotDesktopServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "test.mock-bot-desktop")
     private let listener: NWListener
     private let lock = OSAllocatedUnfairLock()
@@ -1005,9 +1005,14 @@ private final class MockBotDesktopServer: @unchecked Sendable {
         lock.withLock { _delegateRunCalls }
     }
 
+    private let beforeMetaBroadcast: @Sendable () -> Void
     private let snapshot: @Sendable (String, JSONValue?) -> JSONValue
 
-    init(snapshot: @escaping @Sendable (String, JSONValue?) -> JSONValue = { _, _ in .null }) throws {
+    init(
+        snapshot: @escaping @Sendable (String, JSONValue?) -> JSONValue = { _, _ in .null },
+        beforeMetaBroadcast: @escaping @Sendable () -> Void = {}
+    ) throws {
+        self.beforeMetaBroadcast = beforeMetaBroadcast
         self.snapshot = snapshot
         listener = try NWListener(using: .tcp, on: .any)
         let ready = DispatchSemaphore(value: 0)
@@ -1187,6 +1192,7 @@ private final class MockBotDesktopServer: @unchecked Sendable {
                 }
                 return patch
             }
+            beforeMetaBroadcast()
             broadcast(kind: "session:meta-updated", data: merged)
             reply(.null)
         case "session:delegateRun":

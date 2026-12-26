@@ -58,6 +58,44 @@ struct ThreadView: View {
     }
 }
 
+// Only idle edits stage a speed. Otherwise the picker follows the session's live value.
+struct ThreadRuntimeSelection: Equatable {
+    var modelId = ""
+    var reasoning = ""
+    var speed: SpeedMode?
+
+    // A model switch needs a complete, compatible selection. Other edits must not overwrite
+    // settings changed on the desktop while the sheet was open.
+    func changes(
+        from original: Self, target: RemoteModel, currentSpeed: SpeedMode
+    ) -> (modelId: String?, reasoningEffort: String?, speed: String?)? {
+        let modelChanged = modelId != original.modelId
+        let reasoningChanged = target.id == modelId && reasoning != original.reasoning
+        let speedChanged = target.supportsFast && speed != nil && speed != currentSpeed
+        guard modelChanged || reasoningChanged || speedChanged else { return nil }
+        let effort = reasoning.isEmpty ? "off" : reasoning
+        let resolvedSpeed = target.supportsFast ? (speed ?? currentSpeed) : .standard
+        return (
+            modelChanged ? modelId : nil,
+            modelChanged || reasoningChanged ? effort : nil,
+            modelChanged || speedChanged ? resolvedSpeed.rawValue : nil
+        )
+    }
+}
+
+private extension View {
+    func threadErrorAlert(_ message: Binding<String?>) -> some View {
+        alert(L10n.Common.actionFailed, isPresented: Binding(
+            get: { message.wrappedValue != nil },
+            set: { if !$0 { message.wrappedValue = nil } }
+        )) {
+            Button(L10n.Common.ok, role: .cancel) {}
+        } message: {
+            Text(message.wrappedValue ?? "")
+        }
+    }
+}
+
 private struct ThreadContent: View {
     @Environment(Router.self) private var router
     @Environment(\.navigationWidth) private var navigationWidth
@@ -74,8 +112,10 @@ private struct ThreadContent: View {
     @State private var pickedReasoning: String?
     // Bumped on every pick, so a finished update never clears a newer pick.
     @State private var reasoningPicks = 0
-    // Latest reasoning level update; runs started from here wait for it so they use the new level.
-    @State private var reasoningUpdate: Task<Void, Never>?
+    // Keep the last speed pick visible until the desktop confirms it.
+    @State private var pendingSpeed: (id: UUID, value: SpeedMode)?
+    // Prompts wait for runtime changes, which reach the desktop in the order they were picked.
+    @State private var runtimeUpdate: Task<Void, Never>?
     @State private var errorMessage: String?
     @State private var notice: String?
     @State private var showsAsk = false
@@ -87,11 +127,9 @@ private struct ThreadContent: View {
     @State private var isTogglingBotStatus = false
     // Selection edited in the model sheet; applied to the conversation when the sheet closes.
     @State private var showsModelSheet = false
-    @State private var sheetModelId = ""
-    @State private var sheetReasoning = ""
-    @State private var sheetSpeed = SpeedMode.standard
-    @State private var sheetOriginal = ""
-    // The sheet was opened during a run: like the desktop's model menu, only the reasoning level can change.
+    @State private var sheetSelection = ThreadRuntimeSelection()
+    @State private var sheetOriginal = ThreadRuntimeSelection()
+    // During a run the model is locked and the speed picker updates the live session directly.
     @State private var sheetLocksModel = false
     // Sent prompt being edited in place, like the desktop's message editing.
     @State private var editingEntryId: String?
@@ -182,7 +220,22 @@ private struct ThreadContent: View {
     }
 
     private var currentSpeed: SpeedMode {
-        (model.session?.speed ?? client.defaults.speed) == SpeedMode.fast.rawValue ? .fast : .standard
+        guard currentModel?.supportsFast == true else { return .standard }
+        if let pendingSpeed { return pendingSpeed.value }
+        // The desktop also displays the legacy "max" speed as fast.
+        switch model.session?.speed ?? client.defaults.speed {
+        case "fast", "max": return .fast
+        default: return .standard
+        }
+    }
+
+    private var sessionSpeed: Binding<SpeedMode> {
+        Binding(get: { currentSpeed }, set: setSpeed)
+    }
+
+    private var sheetSpeed: Binding<SpeedMode> {
+        if sheetLocksModel { return sessionSpeed }
+        return Binding(get: { sheetSelection.speed ?? currentSpeed }, set: { sheetSelection.speed = $0 })
     }
 
     private var currentModel: RemoteModel? {
@@ -212,22 +265,21 @@ private struct ThreadContent: View {
         return Double(index) / Double(choices.count - 1)
     }
 
-    // Like the desktop's model menu, the model can only be changed while no run is active;
-    // the reasoning level can be changed at any time.
+    // Running sessions lock the model, not the reasoning level or speed.
     private var canChangeModel: Bool {
         !model.isRunning
     }
 
-    // Like the desktop composer, runtime settings are locked while a run is active, and Bot
-    // sessions hide model/speed commands (model settings belong on the Bot form instead).
+    // Bot settings belong on the Bot form. Only the speed shortcut is available during a run.
     private var commands: [SlashCommand] {
-        guard client.isConnected, !model.isRunning else { return [] }
+        guard client.isConnected else { return [] }
         var commands: [SlashCommand] = []
         if !model.isBotSession, currentModel?.supportsFast == true {
             commands.append(.fast(isOn: currentSpeed == .fast) {
-                toggleFast()
+                setSpeed(currentSpeed == .fast ? .standard : .fast)
             })
         }
+        guard !model.isRunning else { return commands }
         // The desktop can only compact a conversation that has entries.
         if !model.entries.isEmpty {
             commands.append(.compact {
@@ -288,7 +340,6 @@ private struct ThreadContent: View {
                         showsModelSheet = false
                     }
                 } else {
-                    // A finished run unlocks the open settings; closing them then applies the full selection.
                     sheetLocksModel = false
                 }
             }
@@ -311,10 +362,10 @@ private struct ThreadContent: View {
             .task(id: skillsKey) {
                 await client.loadSkills(projectPath: projectPath)
             }
-            .onChange(of: sheetModelId) {
+            .onChange(of: sheetSelection.modelId) {
                 normalizeSheetSelection()
             }
-            .onChange(of: client.reasoningChoices(for: client.model(id: sheetModelId))) {
+            .onChange(of: client.reasoningChoices(for: client.model(id: sheetSelection.modelId))) {
                 if showsModelSheet { normalizeSheetSelection() }
             }
             .onChange(of: router.externalNavigationRevision) { _, _ in
@@ -332,13 +383,14 @@ private struct ThreadContent: View {
             .sheet(isPresented: $showsModelSheet, onDismiss: applyModelSheet) {
                 AdvancedSettingsSheet(
                     models: client.availableModels,
-                    modelId: $sheetModelId,
-                    reasoningChoices: client.reasoningChoices(for: client.model(id: sheetModelId)),
-                    reasoning: $sheetReasoning,
-                    supportsFast: client.model(id: sheetModelId)?.supportsFast ?? false,
-                    speed: $sheetSpeed,
+                    modelId: $sheetSelection.modelId,
+                    reasoningChoices: client.reasoningChoices(for: client.model(id: sheetSelection.modelId)),
+                    reasoning: $sheetSelection.reasoning,
+                    supportsFast: client.model(id: sheetSelection.modelId)?.supportsFast ?? false,
+                    speed: sheetSpeed,
                     isRunActive: sheetLocksModel
                 )
+                .threadErrorAlert($errorMessage)
             }
             .transientNotice($notice)
             .sheet(isPresented: $showsAsk) {
@@ -377,11 +429,8 @@ private struct ThreadContent: View {
                     rename()
                 }
             }
-            .alert(L10n.Common.actionFailed, isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
-                Button(L10n.Common.ok, role: .cancel) {}
-            } message: {
-                Text(errorMessage ?? "")
-            }
+            // Present live speed errors on the sheet itself so a failure doesn't dismiss the user's edits.
+            .threadErrorAlert(showsModelSheet ? .constant(nil) : $errorMessage)
     }
 
     private var baseContent: some View {
@@ -461,6 +510,7 @@ private struct ThreadContent: View {
                         }
                     ),
                     canChangeModel: canChangeModel,
+                    speed: currentModel?.supportsFast == true ? sessionSpeed : nil,
                     onOpenSettings: {
                         showsReasoningSlider = false
                         isPromptFocused = false
@@ -791,7 +841,7 @@ private struct ThreadContent: View {
         if collapseKeyboardAfterSend {
             isPromptFocused = false
         }
-        let update = reasoningUpdate
+        let update = runtimeUpdate
         // Until it is handed to the desktop, a prompt with attachments keeps later prompts from overtaking it.
         let locks = !sentAttachments.isEmpty
         if locks {
@@ -848,7 +898,7 @@ private struct ThreadContent: View {
         let payload = editDraft.payload(knownSkills: skills, trigger: client.defaults.skillTrigger)
         guard !payload.text.isEmpty else { return }
         isSubmittingEdit = true
-        let update = reasoningUpdate
+        let update = runtimeUpdate
         Task {
             await update?.value
             do {
@@ -865,12 +915,24 @@ private struct ThreadContent: View {
         }
     }
 
-    private func toggleFast() {
-        let speed: SpeedMode = currentSpeed == .fast ? .standard : .fast
-        Task {
+    private func setSpeed(_ speed: SpeedMode) {
+        guard currentModel?.supportsFast == true, speed != currentSpeed else { return }
+        let pick = UUID()
+        pendingSpeed = (pick, speed)
+        let previous = runtimeUpdate
+        let modelId = currentModelId
+        runtimeUpdate = Task {
+            defer {
+                if pendingSpeed?.id == pick { pendingSpeed = nil }
+            }
+            await previous?.value
+            guard !model.isBotSession, !model.isDeleted, modelId == currentModelId,
+                  currentModel?.supportsFast == true else { return }
             do {
                 try await client.setSessionRuntime(id: model.sessionId, speed: speed.rawValue)
-                notice = speed == .fast ? L10n.Composer.fastModeEnabledNotice : L10n.Composer.fastModeDisabledNotice
+                if pendingSpeed?.id == pick, !showsModelSheet {
+                    notice = speed == .fast ? L10n.Composer.fastModeEnabledNotice : L10n.Composer.fastModeDisabledNotice
+                }
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -888,10 +950,10 @@ private struct ThreadContent: View {
         }
     }
 
-    // Without reasoning levels the model settings open instead, if the model can be changed.
+    // Models without reasoning levels can still offer a speed picker during a run.
     private func showReasoningSlider() {
         guard !reasoningChoices.isEmpty else {
-            if canChangeModel {
+            if canChangeModel || currentModel?.supportsFast == true {
                 isPromptFocused = false
                 openModelSheet()
             }
@@ -910,10 +972,9 @@ private struct ThreadContent: View {
             return
         }
         let pick = reasoningPicks
-        let previous = reasoningUpdate
+        let previous = runtimeUpdate
         let sessionId = model.sessionId
-        reasoningUpdate = Task {
-            // Updates reach the desktop in the order they were picked.
+        runtimeUpdate = Task {
             await previous?.value
             do {
                 try await client.setSessionRuntime(id: sessionId, reasoningEffort: picked)
@@ -929,53 +990,49 @@ private struct ThreadContent: View {
 
     private func openModelSheet() {
         sheetLocksModel = !canChangeModel
-        sheetModelId = currentModelId
-        sheetReasoning = shownReasoning
-        sheetSpeed = currentSpeed
+        sheetSelection = ThreadRuntimeSelection(modelId: currentModelId, reasoning: shownReasoning)
         normalizeSheetSelection()
-        sheetOriginal = sheetSelectionKey
+        sheetOriginal = sheetSelection
         showsModelSheet = true
     }
 
-    private var sheetSelectionKey: String {
-        "\(sheetModelId)|\(sheetReasoning)|\(sheetSpeed.rawValue)"
-    }
-
-    // Keeps reasoning level and speed valid for the model picked in the sheet.
     private func normalizeSheetSelection() {
-        let selected = client.model(id: sheetModelId)
-        sheetReasoning = client.resolvedReasoning(sheetReasoning, for: selected)
-        if sheetSpeed == .fast, selected?.supportsFast != true {
-            sheetSpeed = .standard
+        let selected = client.model(id: sheetSelection.modelId)
+        sheetSelection.reasoning = client.resolvedReasoning(sheetSelection.reasoning, for: selected)
+        if (sheetSelection.speed ?? currentSpeed) == .fast, selected?.supportsFast != true {
+            sheetSelection.speed = .standard
         }
     }
 
     private func applyModelSheet() {
-        guard !sheetModelId.isEmpty, sheetSelectionKey != sheetOriginal else { return }
+        let selection = sheetSelection
+        let original = sheetOriginal
+        guard !selection.modelId.isEmpty, selection != original else { return }
         if sheetLocksModel {
-            // Only the reasoning level could change; it is applied like a level picked in the slider.
-            pickedReasoning = sheetReasoning
+            // Speed was applied immediately. Only a locally edited level remains to be saved.
+            guard selection.modelId == currentModelId, selection.reasoning != original.reasoning else { return }
+            pickedReasoning = selection.reasoning
             reasoningPicks += 1
             applyPickedReasoning()
             return
         }
-        // A run started meanwhile locks the model, like the desktop's model menu.
         guard canChangeModel else { return }
-        let modelChanged = sheetModelId != currentModelId
-        let modelId = sheetModelId
-        // Like the desktop's `normalizeModelPreferences`, a model without reasoning levels uses "off".
-        let reasoning = sheetReasoning.isEmpty ? "off" : sheetReasoning
-        let speed = sheetSpeed.rawValue
-        let label = client.model(id: modelId)?.label ?? modelId
-        let update = reasoningUpdate
-        Task {
-            // A level picked in the slider before opening the sheet must not land after this update.
+        let update = runtimeUpdate
+        runtimeUpdate = Task {
             await update?.value
-            // A run may have started while waiting.
-            guard canChangeModel else { return }
+            // Recheck the run and target capabilities after any earlier updates.
+            guard canChangeModel, !model.isDeleted, !model.isBotSession else { return }
+            let targetId = selection.modelId != original.modelId ? selection.modelId : currentModelId
+            guard let target = client.model(id: targetId),
+                  let changes = selection.changes(from: original, target: target, currentSpeed: currentSpeed) else { return }
             do {
-                try await client.setSessionRuntime(id: model.sessionId, modelId: modelId, reasoningEffort: reasoning, speed: speed)
-                notice = modelChanged ? L10n.Thread.modelSwitched(label) : L10n.Thread.modelUpdated
+                try await client.setSessionRuntime(
+                    id: model.sessionId,
+                    modelId: changes.modelId,
+                    reasoningEffort: changes.reasoningEffort,
+                    speed: changes.speed
+                )
+                notice = changes.modelId != nil ? L10n.Thread.modelSwitched(target.label) : L10n.Thread.modelUpdated
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -1006,7 +1063,7 @@ private struct ThreadContent: View {
     }
 
     private func resume() {
-        let update = reasoningUpdate
+        let update = runtimeUpdate
         Task {
             await update?.value
             // Taps queued while waiting resume only once.

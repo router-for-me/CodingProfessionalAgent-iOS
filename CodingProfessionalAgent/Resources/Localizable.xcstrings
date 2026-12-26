@@ -30,13 +30,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Only reasoning can be adjusted while a run is active"
+            "value" : "You can’t switch models while a run is active."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "会话运行中，仅可调整智能"
+            "value" : "会话运行中，无法切换模型。"
           }
         }
       }

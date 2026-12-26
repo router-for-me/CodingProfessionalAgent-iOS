@@ -82,6 +82,7 @@ struct ReasoningOverlay: View {
     let levels: [ReasoningChoice]
     @Binding var selection: String
     var canChangeModel = true
+    var speed: Binding<SpeedMode>?
     let onOpenSettings: () -> Void
     let onDismiss: () -> Void
 
@@ -131,6 +132,21 @@ struct ReasoningOverlay: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+            }
+            if let speed {
+                let isFast = speed.wrappedValue == .fast
+                Button {
+                    speed.wrappedValue = speed.wrappedValue == .fast ? .standard : .fast
+                } label: {
+                    Image(systemName: isFast ? "bolt.fill" : "bolt")
+                        .foregroundStyle(isFast ? Theme.accent : Color.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.Composer.fastTitle)
+                .accessibilityValue(speed.wrappedValue.title)
+                .accessibilityAddTraits(isFast ? .isSelected : [])
             }
         }
         .font(.system(size: 22, weight: .medium))
